@@ -95,6 +95,7 @@ class FakeAudioNode {
     this.ratio = new FakeAudioParam(context);
     this.attack = new FakeAudioParam(context);
     this.release = new FakeAudioParam(context);
+    this.offset = new FakeAudioParam(context);
   }
 
   connect(target, ...ports) {
@@ -130,6 +131,7 @@ class FakeAudioContext {
     this.iirFilters = [];
     this.panners = [];
     this.waveShapers = [];
+    this.constants = [];
     this.buffers = [];
     FakeAudioContext.instances.push(this);
   }
@@ -203,6 +205,15 @@ class FakeAudioContext {
   createGain() {
     const node = new FakeAudioNode('gain', this);
     this.gains.push(node);
+    return node;
+  }
+
+  createConstantSource() {
+    const node = new FakeAudioNode('constant', this);
+    node.start = () => {
+      node.started = true;
+    };
+    this.constants.push(node);
     return node;
   }
 

@@ -126,6 +126,21 @@ when the turn-down is left out; and that no setting of the equalizer brings
 any pitch nearer the limiter than the quarter of the boost the turn-down
 leaves.
 
+The stage takes the room a player leaves off that turn-down. A song the
+player has turned down (its own volume slider, or a site that turns loud
+songs down) arrives with room over it, and turning it down again cost volume
+for nothing. So that the boosted bass still can't push the limiter, the bass
+that a boost adds eases off by itself when the whole sound would reach the
+limiter (`connectBassEase`): the sound ahead of the Bass band is taken off
+the sound behind it, and only that difference is scaled, by a level a
+compressor works out from the whole. The test plays the same kick drum and
+tone as a player at half volume or less hands them over, and at full volume,
+and checks in both browsers that the kicks take the tone down by less than
+with the equalizer flat; that the kicks still come out louder by about the
+Bass setting; that the same room used without the easing lets the kicks take
+the tone down again; and that the easing changes nothing where it has nothing
+to do (a quiet song, a Bass cut).
+
 ## The audio suites
 
 The tests above can't hear the audio. The audio regression suite

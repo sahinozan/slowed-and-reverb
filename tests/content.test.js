@@ -89,12 +89,83 @@ describe('content script audio processing', () => {
     assert.equal(context.gains[6].gain.value, 10 ** (-3 / 20));
     assert.equal(context.panners[0].pan.value, -0.25);
     assert.equal(context.waveShapers[0].curve.length, 1024);
+    // The Bass boost's easing is connected first, so its detector comes
+    // before the limiter: see the limiter stage.
     assert.deepEqual(
-      ['threshold', 'knee', 'ratio', 'attack', 'release'].map(
-        (key) => context.compressors[0][key].value
-      ),
-      [-3, 3, 20, 0.003, 0.25]
+      context.compressors.map((node) => ['threshold', 'knee', 'ratio', 'attack', 'release'].map((key) => node[key].value)),
+      [
+        [0, 0, 20, 0.01, 1],
+        [-3, 3, 20, 0.003, 0.25]
+      ]
     );
+    // What the easing listens to: the sound as loud as it will reach the
+    // limiter, against the level it is held under (-2.5 dB). The dry part
+    // at 0.85, half of the echo's 0.2, and Saturation's 0.18.
+    const listen = context.filters[0].connections[1].target;
+    const headroom = 10 ** (-3 / 20);
+    const threshold = 10 ** (-2.5 / 20);
+    const expected = (headroom * (0.85 + 0.2 / 2)) / (1 - (0.18 * headroom) / threshold) / threshold;
+    assert.ok(Math.abs(listen.gain.value - expected) < 1e-12, `the easing listens at ${listen.gain.value}, expected ${expected}`);
+  });
+
+  // A player that is turned down hands the song over with room over it, so
+  // an equalizer boost needs less of a turn-down, or none (see the limiter
+  // stage). YouTube turns loud songs down this way, and a listener may too.
+  test("takes the room the player's volume leaves off the turn-down, and follows the volume", async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, eqLow: 8, eqMid: 0, eqHigh: 0 };
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+    const { context, media } = harness;
+    const mixed = context.gains[6];
+    const listen = context.filters[0].connections[1].target;
+    const threshold = 10 ** (-2.5 / 20);
+    const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-12, `${what}: ${actual}, expected ${expected}`);
+    // The player's volume changes, and the changes play out.
+    const setVolume = (volume) => {
+      media.volume = volume;
+      media.dispatchEvent(new harness.window.Event('volumechange'));
+      const at = context.currentTime;
+      FakeAudioContext.advance(1);
+      return at;
+    };
+
+    near(mixed.gain.value, 10 ** (-6 / 20), 'at full volume, Bass at +8 dB turns the sound down by 6 dB');
+    near(listen.gain.value, 10 ** (-6 / 20) / threshold, 'and the easing listens to the sound turned down');
+
+    const at = setVolume(0.5);
+    near(mixed.gain.value, 1, 'at half volume the player has left the room itself');
+    near(listen.gain.value, 1 / threshold, 'and the easing listens to the sound as it is');
+    // Faded like any other change: it starts 20 ms ahead and takes 25 ms.
+    assert.deepEqual(ramps(mixed.gain).at(-1), { to: 1, endTime: Math.round((at + 0.045) * 1000) / 1000 });
+    assert.ok(largestStep(mixed.gain, at, at + 0.1) < 0.05, 'the turn-down fades');
+
+    setVolume(0.75);
+    near(mixed.gain.value, 10 ** (-(6 + 20 * Math.log10(0.75)) / 20), 'at three quarters, what the room does not cover is taken off');
+    setVolume(1);
+    near(mixed.gain.value, 10 ** (-6 / 20), 'and at full volume all of it again');
+
+    // With the effect off, the player's volume changes nothing.
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: false });
+    const changes = [mixed.gain.ramps.length, listen.gain.ramps.length];
+    setVolume(0.5);
+    assert.deepEqual([mixed.gain.ramps.length, listen.gain.ramps.length], changes);
+  });
+
+  test('never eases a Bass cut, and eases a boost again when it comes back', async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, eqLow: 6, eqMid: 0, eqHigh: 0 };
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+    const listen = harness.context.filters[0].connections[1].target;
+    assert.ok(listen.gain.value > 0, 'a boost is eased');
+
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...settings, eqLow: -6 }, enabled: true });
+    assert.equal(listen.gain.value, 0, 'a cut is not');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...settings, eqLow: 0, eqHigh: 12 }, enabled: true });
+    assert.equal(listen.gain.value, 0, 'nor is another band');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+    assert.ok(listen.gain.value > 0, 'a boost is eased again');
   });
 
   test('fades settings instead of switching them', async (t) => {
