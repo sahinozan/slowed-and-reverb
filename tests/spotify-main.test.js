@@ -277,6 +277,10 @@ describe('Spotify main-world audio engine', () => {
     near(mixed.gain.value, 10 ** (-6 / 20), 'Bass at +8 dB turns the sound down by 6 dB');
     near(listen.gain.value, 10 ** (-6 / 20) / threshold, 'and the easing listens to the sound turned down');
     assert.deepEqual([eased.gain.value, plain.gain.value], [1, 0], 'a boost goes through the easing');
+    // The easing holds the sound back 20 ms, so the turn-down changes that
+    // much later than what the easing listens with.
+    const later = mixed.gain.ramps.at(-1).endTime - listen.gain.ramps.at(-1).endTime;
+    assert.ok(Math.abs(later - 0.02) < 1e-9, `the turn-down changed ${later} s after the easing's listening`);
 
     const changes = mixed.gain.ramps.length;
     for (const volume of [0.5, 0.1, 1]) {
@@ -286,6 +290,14 @@ describe('Spotify main-world audio engine', () => {
       near(mixed.gain.value, 10 ** (-6 / 20), `with the player at ${volume}`);
     }
     assert.equal(mixed.gain.ramps.length, changes, "the player's volume changes nothing");
+    // Nor is it counted when the settings are next applied.
+    harness.media.volume = 0.5;
+    harness.apply(true, { ...settings, reverb: 10 });
+    await settle();
+    near(mixed.gain.value, 10 ** (-6 / 20), 'with the player at 0.5 and the settings applied again');
+    harness.media.volume = 1;
+    harness.apply(true, settings);
+    await settle();
 
     harness.apply(true, { ...settings, eqLow: -6 });
     await settle();

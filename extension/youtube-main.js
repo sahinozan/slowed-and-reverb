@@ -488,9 +488,10 @@
   // gain to every loud sample whatever its size, so it takes that much of
   // the room under the threshold away. Pan puts up to all of one side onto
   // the other, and bass is nearly always the same on both sides, so it
-  // counts in full. Width and the reverb's tail are not counted: bass
-  // seldom differs between the sides, and the limiter after this is there
-  // for what is left.
+  // counts in full: bass on one side only, panned to that side, eases off
+  // more than it has to, never less. Width and the reverb's tail are not
+  // counted: bass seldom differs between the sides, and the limiter after
+  // this is there for what is left.
   //
   // A cut, or no boost, goes past the easing whole. The detector's gain is
   // under 1 for its first half second and for a second after a boost has
@@ -501,6 +502,21 @@
     const panned = headroom * (1 + Math.sin((Math.PI / 2) * Math.min(1, Math.abs(pan) || 0)));
     const reaches = (panned * (dry + echo / 2)) / Math.max(0.25, 1 - (saturation * panned) / threshold);
     return { listen: reaches / threshold, eased: 1, plain: 0 };
+  }
+
+  // Sets the turn-down on `mixed` and the easing's gains. The sound reaches
+  // the mix a lookahead after it passed the equalizer, so the turn-down and
+  // the easing's two paths change that much later than the equalizer does.
+  // Changed together with it, a Bass boost being taken away would still be
+  // on its way while the turn-down was lifting already, and the limiter
+  // took the whole song down for it. What the easing listens with changes
+  // with the equalizer: the detector hears the sound before the wait.
+  // `set(param, value, wait)` makes one change, `wait` seconds late.
+  function setBassEase(ease, mixed, headroom, gains, set) {
+    set(mixed.gain, headroom, BASS_EASE.lookahead);
+    set(ease.listen.gain, gains.listen, 0);
+    set(ease.eased.gain, gains.eased, BASS_EASE.lookahead);
+    set(ease.plain.gain, gains.plain, BASS_EASE.lookahead);
   }
   // ---- End of the limiter stage ----
 
@@ -545,8 +561,9 @@
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
   }
 
-  function smoothTo(param, value) {
-    const start = audioContext.currentTime + SCHEDULE_AHEAD_SECONDS;
+  // `wait` seconds later than other changes made now, for setBassEase.
+  function smoothTo(param, value, wait = 0) {
+    const start = audioContext.currentTime + SCHEDULE_AHEAD_SECONDS + wait;
     schedulePath(audioContext, param, start, [
       { time: start + SMOOTHING_SECONDS, value, ramp: true }
     ]);
@@ -775,7 +792,6 @@
   function applyHeadroom(media, pipeline) {
     const settings = currentSettings;
     const headroom = limiterHeadroom(settings, siteVolume(media));
-    smoothTo(pipeline.mixed.gain, headroom);
     const gains = bassEaseGains(
       settings.eqLow,
       headroom,
@@ -784,7 +800,7 @@
       (settings.saturation / 100) * SATURATION_WET_SCALE,
       settings.pan / 100
     );
-    for (const name of ['listen', 'eased', 'plain']) smoothTo(pipeline.bassEase[name].gain, gains[name]);
+    setBassEase(pipeline.bassEase, pipeline.mixed, headroom, gains, smoothTo);
   }
 
   function createPipeline(media) {

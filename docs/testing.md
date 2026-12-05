@@ -135,19 +135,23 @@ gives; the listener's own slider is never counted, or its top half would
 stop changing the volume. Mid and Treble get none of the room. So that the
 boosted bass still doesn't push the limiter, the bass that a boost adds eases
 off by itself when the whole sound would reach the limiter
-(`connectBassEase`): the sound ahead of the Bass band is taken off the sound
-behind it, and only that difference is scaled, by a level a compressor works
-out from the whole. What the easing listens to is worked out from the
+(`connectBassEase`): the sound before the Bass band is subtracted from the
+sound after it, and only that difference is scaled, by a level a compressor
+works out from the whole. What the easing listens to is worked out from the
 settings (`bassEaseGains`), counting Reverb's dry part, Echo, Saturation and
 Pan but not Width or the reverb's tail, so the limiter still has the last
-word. The test plays the same kick drum and tone as a site that has turned
+word. The easing holds the sound back 20 ms, so the turn-down and the
+easing's two paths change that much later than the equalizer
+(`setBassEase`). The test plays the same kick drum and tone as a site that has turned
 the song down by half or more hands them over, and at full level, and checks
 in both browsers that the kicks take the tone down by 0.4 dB at most; that
 the kicks still come out louder by about the Bass setting; that the same
 room used without the easing lets the kicks take the tone down again, also
-for a kick on one side alone; that the easing changes nothing where it has
-nothing to do; and that a Bass cut is the cut from the first sample, where
-one sent through the easing is not.
+for a kick on either side alone; that the easing changes nothing where it
+has nothing to do; that a Bass cut is the cut from the first sample, where
+one sent through the easing is not; and that taking a boost away during a
+long low note hardly moves the limiter, where the turn-down lifted together
+with the equalizer takes the song down by 5 dB.
 
 ## The audio suites
 

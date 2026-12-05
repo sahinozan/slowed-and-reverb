@@ -102,7 +102,8 @@ describe('limiter stage', () => {
       assert.equal(source.split('connectLimiter(').length - 1, 2, `${file} connects the limiter once`);
       assert.equal(source.split('limiterHeadroom(').length - 1, 2, `${file} turns the sound down for the equalizer once`);
       assert.equal(source.split('connectBassEase(').length - 1, 2, `${file} connects the Bass boost's easing once`);
-      assert.equal(source.split('bassEaseGains(').length - 1, 2, `${file} sets the easing's gains once`);
+      assert.equal(source.split('bassEaseGains(').length - 1, 2, `${file} works out the easing's gains once`);
+      assert.equal(source.split('setBassEase(').length - 1, 2, `${file} sets the turn-down and the easing's gains once`);
     }
   });
 
@@ -206,6 +207,22 @@ describe('limiter stage', () => {
     for (const bass of [0, -0.5, -12, NaN, undefined]) {
       assert.deepEqual({ ...stage.bassEaseGains(bass, 1, 1, 0.5, 0.6, 1) }, { listen: 0, eased: 0, plain: 1 }, `Bass at ${bass} dB`);
     }
+  });
+
+  // The sound reaches the mix 20 ms after it passed the equalizer. With the
+  // turn-down lifted together with the equalizer, taking a Bass boost away
+  // had the limiter take the whole song down by 5 dB for a moment.
+  test('the turn-down and the easing\'s two paths change a lookahead after the equalizer', () => {
+    const stage = loadLimiterStage(stageOf(LIMITER_STAGE_FILES[0]), { userAgent: CHROMIUM });
+    const ease = { listen: { gain: 'listen' }, eased: { gain: 'eased' }, plain: { gain: 'plain' } };
+    const changes = [];
+    stage.setBassEase(ease, { gain: 'mixed' }, 0.5, { listen: 0.7, eased: 1, plain: 0 }, (...change) => changes.push(change));
+    assert.deepEqual(changes, [
+      ['mixed', 0.5, 0.02],
+      ['listen', 0.7, 0],
+      ['eased', 1, 0.02],
+      ['plain', 0, 0.02]
+    ]);
   });
 
   // The easing's own graph. `before` is the sound ahead of the Bass band and

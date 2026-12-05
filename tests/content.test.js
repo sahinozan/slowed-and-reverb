@@ -144,8 +144,11 @@ describe('content script audio processing', () => {
     const at = setVolume(100, 0.5);
     near(mixed.gain.value, 1, 'a song YouTube has turned down by half has the room already');
     near(listen.gain.value, 1 / threshold, 'and the easing listens to the sound as it is');
-    // Faded like any other change: it starts 20 ms ahead and takes 25 ms.
-    assert.deepEqual(ramps(mixed.gain).at(-1), { to: 1, endTime: Math.round((at + 0.045) * 1000) / 1000 });
+    // Faded like any other change, it starts 20 ms ahead and takes 25 ms,
+    // and the turn-down a further 20 ms later: the easing holds the sound
+    // back that long.
+    assert.deepEqual(ramps(listen.gain).at(-1), { to: 1 / threshold, endTime: Math.round((at + 0.045) * 1000) / 1000 });
+    assert.deepEqual(ramps(mixed.gain).at(-1), { to: 1, endTime: Math.round((at + 0.065) * 1000) / 1000 });
     assert.ok(largestStep(mixed.gain, at, at + 0.1) < 0.05, 'the turn-down fades');
 
     setVolume(100, 0.75);
