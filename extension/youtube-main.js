@@ -318,19 +318,24 @@
   // down first, by three quarters of the largest of the three boosts, which
   // is about what a boost adds to a song's loudest moments.
   //
-  // A song that is already turned down has that much room under the
-  // limiter, so only what the boost needs beyond it is taken off. `volume`
-  // is the player's own volume, which reaches the graph before the effect
-  // does (at half volume the samples that arrive are half as large, measured
-  // in Chromium and in Firefox). It holds the listener's volume slider and,
-  // on YouTube, how far YouTube itself has turned a loud song down (YouTube
-  // Music lets most songs through at full level).
+  // A song the site has already turned down has that much room under the
+  // limiter, so for a Bass boost only what it needs beyond that room is
+  // taken off. `siteVolume` is how far the site itself has turned the song
+  // down, as a gain: YouTube turns loud songs down through the player's own
+  // volume, which reaches the graph before the effect does (at half volume
+  // the samples that arrive are half as large, measured in Chromium and in
+  // Firefox). An engine that cannot tell leaves it out, and the listener's
+  // own volume slider is never counted: taking its room off the turn-down
+  // would undo what the listener just did with it. Mid and Treble get no
+  // such room, because only the Bass boost eases off by itself (below), and
+  // without that a boost that meets room still reaches the limiter on a
+  // sound that is all in its band.
   const EQUALIZER_TURN_DOWN = 0.75;
 
-  function limiterHeadroom({ eqLow, eqMid, eqHigh }, volume) {
-    const needed = EQUALIZER_TURN_DOWN * Math.max(0, eqLow, eqMid, eqHigh);
-    const room = volume > 0 && volume < 1 ? -20 * Math.log10(volume) : 0;
-    return 10 ** (-Math.max(0, needed - room) / 20);
+  function limiterHeadroom({ eqLow, eqMid, eqHigh }, siteVolume) {
+    const room = siteVolume > 0 && siteVolume < 1 ? -20 * Math.log10(siteVolume) : 0;
+    const needed = Math.max(0, EQUALIZER_TURN_DOWN * eqLow - room, EQUALIZER_TURN_DOWN * eqMid, EQUALIZER_TURN_DOWN * eqHigh);
+    return 10 ** (-needed / 20);
   }
 
   // The Bass boost eases off by itself when a song has no room for it. How
@@ -363,8 +368,12 @@
 
   // Puts the easing after the equalizer. `before` is the sound without the
   // Bass shelf and `after` the sound with it, both in stereo. Returns the
-  // node the sound leaves by, and `listen`, the gain of what the detector
-  // hears (bassEaseListen says what to set it to; 0 leaves the bass alone).
+  // node the sound leaves by, and three gains for bassEaseGains' values:
+  // `listen`, how loud the detector hears the sound, and `eased` and
+  // `plain`, how much of what the shelf changes goes through the easing and
+  // how much past it. `stop` ends the detector's steady signal, which would
+  // otherwise keep these nodes alive after their player is gone, and
+  // `start` gives it a new one.
   function connectBassEase(context, before, after) {
     const gain = (value) => {
       const node = context.createGain();
@@ -401,16 +410,27 @@
     right.output.connect(loudest);
     difference.output.connect(loudest);
 
-    const steady = context.createConstantSource();
-    steady.offset.value = BASS_EASE.steady;
-    steady.start();
     const pair = context.createChannelMerger(2);
     loudest.connect(pair, 0, 0);
-    steady.connect(pair, 0, 1);
+    let steady = null;
+    const start = () => {
+      if (steady) return;
+      steady = context.createConstantSource();
+      steady.offset.value = BASS_EASE.steady;
+      steady.connect(pair, 0, 1);
+      steady.start();
+    };
+    const stop = () => {
+      if (!steady) return;
+      steady.stop();
+      steady.disconnect();
+      steady = null;
+    };
+    start();
 
     // The threshold stays at 0 dB, where a compressor's own make-up gain is
     // exactly 1; `listen` turns the sound up by the threshold wanted instead
-    // (bassEaseListen).
+    // (bassEaseGains).
     const detector = context.createDynamicsCompressor();
     detector.channelCount = 2;
     detector.channelCountMode = 'explicit';
@@ -448,25 +468,39 @@
     const twice = gain(0);
     share.connect(once.gain);
     share.connect(twice.gain);
+    const eased = gain(0);
+    const plain = gain(1);
     const output = gain(1);
     before.connect(wait()).connect(output);
-    added.connect(wait()).connect(once).connect(twice).connect(output);
-    return { output, listen };
+    const waited = added.connect(wait());
+    waited.connect(eased).connect(once).connect(twice).connect(output);
+    waited.connect(plain).connect(output);
+    return { output, listen, eased, plain, start, stop };
   }
 
-  // What the easing's detector hears the whole sound multiplied by, for the
-  // Bass setting, the turn-down (limiterHeadroom) and the gains of the dry,
-  // echo and saturation paths: what the sound's peaks are multiplied by on
-  // their way to the limiter, over the threshold. Half of the echo's gain,
-  // because an echo's peaks seldom land on the song's. Saturation adds
-  // about its own gain to every loud sample whatever its size, so it takes
-  // that much of the room under the threshold away. A cut is never eased
-  // (that would put bass back in).
-  function bassEaseListen(eqLow, headroom, dry, echo, saturation) {
-    if (!(eqLow > 0)) return 0;
+  // What to set the easing's three gains to, for the Bass setting, the
+  // turn-down (limiterHeadroom), the gains of the dry, echo and saturation
+  // paths, and Pan from -1 to 1.
+  //
+  // `listen` is what the sound's peaks are multiplied by on their way to
+  // the limiter, over the threshold. Half of the echo's gain, because an
+  // echo's peaks seldom land on the song's. Saturation adds about its own
+  // gain to every loud sample whatever its size, so it takes that much of
+  // the room under the threshold away. Pan puts up to all of one side onto
+  // the other, and bass is nearly always the same on both sides, so it
+  // counts in full. Width and the reverb's tail are not counted: bass
+  // seldom differs between the sides, and the limiter after this is there
+  // for what is left.
+  //
+  // A cut, or no boost, goes past the easing whole. The detector's gain is
+  // under 1 for its first half second and for a second after a boost has
+  // eased, and that would put back part of the bass a cut takes out.
+  function bassEaseGains(eqLow, headroom, dry, echo, saturation, pan) {
+    if (!(eqLow > 0)) return { listen: 0, eased: 0, plain: 1 };
     const threshold = 10 ** (BASS_EASE.threshold / 20);
-    const reaches = (headroom * (dry + echo / 2)) / Math.max(0.25, 1 - (saturation * headroom) / threshold);
-    return reaches / threshold;
+    const panned = headroom * (1 + Math.sin((Math.PI / 2) * Math.min(1, Math.abs(pan) || 0)));
+    const reaches = (panned * (dry + echo / 2)) / Math.max(0.25, 1 - (saturation * panned) / threshold);
+    return { listen: reaches / threshold, eased: 1, plain: 0 };
   }
   // ---- End of the limiter stage ----
 
@@ -693,6 +727,7 @@
     pipeline.processed.connect(audioContext.destination);
     media.addEventListener('play', pipeline.playListener);
     media.addEventListener('volumechange', pipeline.volumeListener);
+    pipeline.bassEase.start();
     pipeline.connected = true;
     activePipelines.set(media, pipeline);
     return true;
@@ -706,6 +741,8 @@
     pipeline.processed.disconnect();
     media.removeEventListener('play', pipeline.playListener);
     media.removeEventListener('volumechange', pipeline.volumeListener);
+    // Its steady signal would keep the easing's nodes alive for good.
+    pipeline.bassEase.stop();
     pipeline.connected = false;
     activePipelines.delete(media);
   }
@@ -716,23 +753,38 @@
     }
   }
 
+  // How far YouTube itself has turned the song down, as a gain. YouTube
+  // turns a loud song down through the player's volume, together with the
+  // listener's own slider: the player's volume is the slider's value times
+  // YouTube's. The slider's value (0 to 100) comes from YouTube's player,
+  // the element around the video. Where it can't be read, nothing is taken
+  // to be turned down.
+  function siteVolume(media) {
+    try {
+      const slider = media.closest('.html5-video-player')?.getVolume?.();
+      if (!(slider > 0 && slider <= 100) || !(media.volume > 0)) return 1;
+      return Math.min(1, media.volume / (slider / 100));
+    } catch {
+      return 1;
+    }
+  }
+
   // Room under the limiter for what the equalizer turns up, less the room
-  // the player's own volume already leaves, and what the Bass boost's easing
-  // listens to, which follows from it.
+  // YouTube's own turn-down already leaves a Bass boost, and the gains of
+  // the Bass boost's easing, which follow from it.
   function applyHeadroom(media, pipeline) {
     const settings = currentSettings;
-    const headroom = limiterHeadroom(settings, media.volume);
+    const headroom = limiterHeadroom(settings, siteVolume(media));
     smoothTo(pipeline.mixed.gain, headroom);
-    smoothTo(
-      pipeline.bassListen.gain,
-      bassEaseListen(
-        settings.eqLow,
-        headroom,
-        1 - (settings.reverb / 100) * REVERB_DRY_DUCK,
-        (settings.echo / 100) * ECHO_WET_SCALE,
-        (settings.saturation / 100) * SATURATION_WET_SCALE
-      )
+    const gains = bassEaseGains(
+      settings.eqLow,
+      headroom,
+      1 - (settings.reverb / 100) * REVERB_DRY_DUCK,
+      (settings.echo / 100) * ECHO_WET_SCALE,
+      (settings.saturation / 100) * SATURATION_WET_SCALE,
+      settings.pan / 100
     );
+    for (const name of ['listen', 'eased', 'plain']) smoothTo(pipeline.bassEase[name].gain, gains[name]);
   }
 
   function createPipeline(media) {
@@ -815,7 +867,7 @@
         eqLow,
         eqMid,
         eqHigh,
-        bassListen: ease.listen,
+        bassEase: ease,
         dry,
         wet,
         echo,
@@ -837,7 +889,8 @@
         resumeAudioContext();
         applySettings(media);
       };
-      // The room the player's volume leaves changes with it.
+      // How far YouTube has turned the song down changes from song to song,
+      // and reaches the page as a change of the player's volume.
       pipeline.volumeListener = () => {
         if (bridgeConnected && effectEnabled) applyHeadroom(media, pipeline);
       };

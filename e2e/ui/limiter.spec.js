@@ -46,18 +46,19 @@
 // turn-down leaves. The audio suite can't hear this either: its tones stay
 // far under the threshold.
 //
-// A fourth is for the room a player leaves. A song the player has turned
-// down (its own volume slider, or a site that turns loud songs down)
-// arrives with room over it, and the turn-down then took volume away for
-// nothing. The stage now takes that room off the turn-down, and so that
-// the boosted bass still cannot push the limiter, only the bass that the
-// boost adds eases off when the whole would reach the limiter
-// (connectBassEase). The test plays the same kick drum and tone as a
-// player at half volume or less hands them over, and at full volume, and
-// checks that the kicks take the tone down by less than with the equalizer
-// flat, that the boost still arrives, that the same room used without the
-// easing lets the kicks take the tone down again, and that the easing
-// changes nothing where it has nothing to do.
+// A fourth is for the room a site leaves. A song the site has turned down
+// (YouTube turns loud songs down) arrives with room over it, and the
+// turn-down then took volume away for nothing. The stage takes that room
+// off the turn-down for a Bass boost, and so that the boosted bass still
+// doesn't push the limiter, only the bass that the boost adds eases off
+// when the whole would reach the limiter (connectBassEase). The test plays
+// the same kick drum and tone as a site that has turned the song down by
+// half or more hands them over, and at full level, and checks that the
+// kicks take the tone down by 0.4 dB at most, that the boost still
+// arrives, that the same room used without the easing lets the kicks take
+// the tone down again, also for a kick on one side alone, that the easing
+// changes nothing where it has nothing to do, and that a Bass cut is the
+// cut from the first sample, where a cut sent through the easing is not.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -94,13 +95,15 @@ const BASS_BOOSTS = [0, 3, 6, 8, 12];
 // combination, to find the loudest any pitch gets.
 const EQUALIZER_STEPS = [-12, -5, 0, 0.5, 6, 12];
 // How the kick drum is played for the Bass boost's easing: the Bass
-// setting in dB and the player's volume, with how far the stage then turns
-// the sound down, in dB. At half volume the player leaves 6 dB of room, and
-// at 0.35 of it 9.1 dB.
+// setting in dB and how far the site has turned the song down, with how
+// far the stage then turns the sound down, in dB. A site at 0.5 leaves 6 dB
+// of room, and at 0.35 it leaves 9.1 dB. `kickOnTheRight` plays the kick on
+// the right side alone and the tone on the left alone.
 const BASS_EASE_CASES = [
   { bass: 8, volume: 0.5, turnDownDb: 0 },
   { bass: 12, volume: 0.5, turnDownDb: 2.98 },
   { bass: 12, volume: 0.35, turnDownDb: 0 },
+  { bass: 12, volume: 0.35, turnDownDb: 0, kickOnTheRight: true },
   { bass: 3, volume: 1, turnDownDb: 2.25 },
   { bass: 8, volume: 1, turnDownDb: 6 },
   { bass: 12, volume: 1, turnDownDb: 9 }
@@ -409,13 +412,15 @@ async function measureEqualizerBoost({ body, sampleRate, equalizer, boosts, step
 }
 
 // Runs in the page. Plays the kick drum and the quiet tone of
-// measureEqualizerBoost, as loud as a player at `volume` hands them over,
-// through a Bass boost and the stage: the easing, the turn-down, the
-// limiter. For each of `cases`, with the easing and with it left idle,
-// returns how far the kicks took the tone down, how much louder the kicks
-// came out than with Bass flat, and the highest peak. Also returns how far
-// the easing's output is from the boost alone, 20 ms later, where it has
-// nothing to do.
+// measureEqualizerBoost, as loud as a site that has turned the song down to
+// `volume` hands them over, through a Bass boost and the stage: the easing,
+// the turn-down, the limiter. For each of `cases`, with the easing and with
+// the boost sent past it, returns how far the kicks took the tone down, how
+// much louder the kicks came out than with Bass flat, and the highest peak;
+// and how far the kicks take the tone down with Bass flat. Also returns how
+// far the easing's output is from the Bass band alone, 20 ms later, where
+// the easing has nothing to do, and for a cut sent through the easing all
+// the same.
 async function measureBassEase({ body, sampleRate, cases }) {
   const stage = new Function('window', body)(window);
   await stage.limiterFilters.known;
@@ -427,14 +432,15 @@ async function measureBassEase({ body, sampleRate, cases }) {
   const TONE_LEVEL = 0.03;
   const MAKE_UP = 10 ** (1.2 / 20);
 
-  const song = new Float32Array(frames);
+  const kick = new Float32Array(frames);
+  const tone = new Float32Array(frames);
   let phase = 0;
   for (let i = 0; i < frames; i++) {
     const sinceKick = (i % (sampleRate / 2)) / sampleRate;
     if (sinceKick === 0) phase = 0;
     phase += (2 * Math.PI * (45 + 105 * Math.exp(-sinceKick / 0.03))) / sampleRate;
-    const kick = 0.85 * Math.sin(phase) * Math.exp(-sinceKick / 0.12) * Math.min(1, sinceKick / 0.002);
-    song[i] = kick + TONE_LEVEL * Math.sin((2 * Math.PI * TONE_HZ * i) / sampleRate);
+    kick[i] = 0.85 * Math.sin(phase) * Math.exp(-sinceKick / 0.12) * Math.min(1, sinceKick / 0.002);
+    tone[i] = TONE_LEVEL * Math.sin((2 * Math.PI * TONE_HZ * i) / sampleRate);
   }
 
   function toneLevel(sound, from, to) {
@@ -449,13 +455,15 @@ async function measureBassEase({ body, sampleRate, cases }) {
   }
 
   // `connect` gets the song at `level` and the same with Bass at `bass`,
-  // and returns the node the sound leaves by.
-  async function render(level, bass, connect) {
+  // and returns the node the sound leaves by. The song is the kick and the
+  // tone on both sides, or the tone on the left and the kick on the right.
+  // Returns the left side, where the tone is, and the right.
+  async function render({ level, bass, kickOnTheRight = false }, connect) {
     const context = new OfflineAudioContext(2, frames, sampleRate);
     const buffer = context.createBuffer(2, frames, sampleRate);
-    const samples = song.map((sample) => sample * level);
-    buffer.copyToChannel(samples, 0);
-    buffer.copyToChannel(samples, 1);
+    const both = kick.map((sample, i) => (sample + tone[i]) * level);
+    buffer.copyToChannel(kickOnTheRight ? tone.map((sample) => sample * level) : both, 0);
+    buffer.copyToChannel(kickOnTheRight ? kick.map((sample) => sample * level) : both, 1);
     const source = context.createBufferSource();
     source.buffer = buffer;
     const shelf = context.createBiquadFilter();
@@ -465,20 +473,26 @@ async function measureBassEase({ body, sampleRate, cases }) {
     source.connect(shelf);
     connect(context, source, shelf).connect(context.destination);
     source.start();
-    return (await context.startRendering()).getChannelData(0);
+    const rendered = await context.startRendering();
+    return [rendered.getChannelData(0), rendered.getChannelData(1)];
   }
 
-  // The stage as an engine uses it. `eased: false` leaves the easing
-  // connected and idle.
-  function played({ bass, volume, eased }) {
+  function setGains(ease, gains) {
+    for (const name of ['listen', 'eased', 'plain']) ease[name].gain.value = gains[name];
+  }
+  const PAST_THE_EASING = { listen: 0, eased: 0, plain: 1 };
+
+  // The stage as an engine uses it. `eased: false` sends what the Bass band
+  // changes past the easing.
+  function played({ bass, volume, kickOnTheRight, eased }) {
     const headroom = stage.limiterHeadroom({ eqLow: bass, eqMid: 0, eqHigh: 0 }, volume);
-    return render(volume, bass, (context, source, shelf) => {
+    return render({ level: volume, bass, kickOnTheRight }, (context, source, shelf) => {
       const ease = stage.connectBassEase(context, source, shelf);
-      ease.listen.gain.value = eased ? stage.bassEaseListen(bass, headroom, 1, 0, 0) : 0;
+      setGains(ease, eased ? stage.bassEaseGains(bass, headroom, 1, 0, 0, 0) : PAST_THE_EASING);
       const mixed = context.createGain();
       mixed.gain.value = headroom;
       return stage.connectLimiter(context, ease.output.connect(mixed));
-    }).then((sound) => ({ sound, headroom }));
+    }).then((sides) => ({ sides, headroom }));
   }
 
   // From 1 s on: the stage's first second has the compressors' opening dip.
@@ -488,42 +502,55 @@ async function measureBassEase({ body, sampleRate, cases }) {
     for (let i = sampleRate; i < frames; i++) sum += sound[i] * sound[i];
     return sum;
   };
+  // How far the kicks take the tone on the left down, and the highest peak.
+  function heard([left, right], volume, headroom) {
+    let lowest = Infinity;
+    let peak = 0;
+    for (let from = sampleRate; from + block <= frames; from += block) lowest = Math.min(lowest, toneLevel(left, from, from + block));
+    for (let i = 0; i < frames; i++) peak = Math.max(peak, Math.abs(left[i]), Math.abs(right[i]));
+    return { toneDropDb: decibels((TONE_LEVEL * volume * headroom * MAKE_UP) / lowest), peak: Math.round(peak * 1000) / 1000 };
+  }
   const results = [];
-  for (const { bass, volume } of cases) {
-    const flat = (await played({ bass: 0, volume, eased: true })).sound;
-    const measured = { bass, volume };
+  for (const { bass, volume, kickOnTheRight = false } of cases) {
+    const flat = await played({ bass: 0, volume, kickOnTheRight, eased: true });
+    const measured = { bass, volume, kickOnTheRight, flatToneDropDb: heard(flat.sides, volume, flat.headroom).toneDropDb };
     for (const eased of [true, false]) {
-      const { sound, headroom } = await played({ bass, volume, eased });
-      let lowest = Infinity;
-      let peak = 0;
-      for (let from = sampleRate; from + block <= frames; from += block) lowest = Math.min(lowest, toneLevel(sound, from, from + block));
-      for (let i = 0; i < frames; i++) peak = Math.max(peak, Math.abs(sound[i]));
+      const { sides, headroom } = await played({ bass, volume, kickOnTheRight, eased });
       measured.turnDownDb = decibels(1 / headroom);
       measured[eased ? 'eased' : 'notEased'] = {
-        toneDropDb: decibels((TONE_LEVEL * volume * headroom * MAKE_UP) / lowest),
-        kicksLouderDb: decibels(Math.sqrt(power(sound) / power(flat))),
-        peak: Math.round(peak * 1000) / 1000
+        ...heard(sides, volume, headroom),
+        // The kick is on the right in every case.
+        kicksLouderDb: decibels(Math.sqrt(power(sides[1]) / power(flat.sides[1])))
       };
     }
     results.push(measured);
   }
 
-  // Where the easing has nothing to do, what leaves it is the boost itself,
-  // 20 ms later: a quiet song with Bass up, and a loud one with Bass down.
+  // Where the easing has nothing to do, what leaves it is the Bass band's
+  // own sound, 20 ms later: a quiet song with Bass up, once the detector's
+  // opening dip has passed, and a loud one with Bass down from the first
+  // sample. `cutThroughTheEasing` is the cut sent through the easing all
+  // the same, as it once was.
   const wait = Math.round(stage.BASS_EASE.lookahead * sampleRate);
-  const idle = [];
-  for (const [name, level, bass] of [['a quiet song with Bass at +12 dB', 0.1, 12], ['a loud song with Bass at -6 dB', 1, -6]]) {
-    const eased = await render(level, bass, (context, source, shelf) => {
+  async function difference(level, bass, gains, from) {
+    const [eased] = await render({ level, bass }, (context, source, shelf) => {
       const ease = stage.connectBassEase(context, source, shelf);
-      ease.listen.gain.value = stage.bassEaseListen(bass, 1, 1, 0, 0);
+      setGains(ease, gains);
       return ease.output;
     });
-    const alone = await render(level, bass, (context, source, shelf) => shelf);
+    const [alone] = await render({ level, bass }, (context, source, shelf) => shelf);
     let largest = 0;
-    for (let i = sampleRate; i < frames; i++) largest = Math.max(largest, Math.abs(eased[i] - alone[i - wait]));
-    idle.push({ name, largestDifference: largest / level });
+    for (let i = Math.max(from, wait); i < frames; i++) largest = Math.max(largest, Math.abs(eased[i] - alone[i - wait]));
+    return largest / level;
   }
-  return { results, idle };
+  return {
+    results,
+    idle: {
+      quietBoost: await difference(0.1, 12, stage.bassEaseGains(12, 1, 1, 0, 0, 0), sampleRate),
+      cut: await difference(1, -6, stage.bassEaseGains(-6, 1, 1, 0, 0, 0), 0),
+      cutThroughTheEasing: await difference(1, -6, { listen: 0, eased: 1, plain: 0 }, 0)
+    }
+  };
 }
 
 const toneAt = (measured, hz) => measured.tones.find((tone) => tone.hz === hz).gainDb;
@@ -638,13 +665,16 @@ for (const file of LIMITER_STAGE_FILES) {
       await testInfo.attach(`bass-ease-${sampleRate}.json`, { body: JSON.stringify(measured, null, 2), contentType: 'application/json' });
       const at = `at ${sampleRate} Hz`;
 
-      for (const [index, { bass, volume, turnDownDb, eased, notEased }] of measured.results.entries()) {
-        const when = `with Bass at +${bass} dB and the player at ${volume} ${at}`;
-        // The room the player's volume leaves is taken off the turn-down.
+      for (const [index, { bass, volume, kickOnTheRight, turnDownDb, flatToneDropDb, eased, notEased }] of measured.results.entries()) {
+        const when = `with Bass at +${bass} dB, the site at ${volume}${kickOnTheRight ? ' and the kick on the right' : ''} ${at}`;
+        // The room the site has left is taken off the turn-down.
         expect(Math.abs(turnDownDb - BASS_EASE_CASES[index].turnDownDb), `${when}, the sound was turned down by ${turnDownDb} dB`).toBeLessThan(0.01);
-        // The kicks take the tone down less than with the equalizer flat
-        // (0.5 dB). Both browsers measured 0.02 to 0.36 dB.
-        expect(eased.toneDropDb, `${when}, the kick took the tone down`).toBeLessThan(0.5);
+        // The kicks take the tone down by 0.4 dB at most, which is less
+        // than a full-level song's kicks do with the equalizer flat
+        // (0.5 dB). Both browsers measured 0.02 to 0.36 dB, and with the
+        // equalizer flat 0.5 dB at full level and none under it.
+        expect(eased.toneDropDb, `${when}, the kick took the tone down, and by ${flatToneDropDb} dB flat`).toBeLessThan(0.4);
+        expect(flatToneDropDb, `with the equalizer flat and the site at ${volume} ${at}, the kick took the tone down`).toBeLessThan(0.6);
         expect(eased.peak, `${when}, the highest peak`).toBeLessThan(0.95);
         // And the boost arrives: against the rest of the song the kicks come
         // out louder by the Bass setting, less up to 3 dB (the shelf gives
@@ -653,9 +683,11 @@ for (const file of LIMITER_STAGE_FILES) {
         expect(standOutDb, `${when}, the kicks stood out by ${standOutDb} dB`).toBeGreaterThan(bass - 3);
         expect(standOutDb, `${when}, the kicks stood out by ${standOutDb} dB`).toBeLessThan(bass);
 
-        // The defect put back: the player's room used without the easing.
+        // The defect put back: the site's room used without the easing.
         // Both browsers measured 0.84, 1.08 and 0.98 dB, against 0.16, 0.02
-        // and 0.02 dB with it.
+        // and 0.02 dB with it. With the kick on the right alone, the same
+        // says that the easing hears both sides: one that heard only the
+        // left would leave this kick as it is.
         if (volume < 1) {
           expect(notEased.toneDropDb, `without the easing, ${when}, the kick took the tone down`).toBeGreaterThan(0.7);
           expect(notEased.toneDropDb - eased.toneDropDb, `the easing ${when}`).toBeGreaterThan(0.6);
@@ -663,10 +695,14 @@ for (const file of LIMITER_STAGE_FILES) {
       }
 
       // Where it has nothing to do, the easing changes nothing: both
-      // browsers measured 0.00006 of the sound's size at most.
-      for (const { name, largestDifference } of measured.idle) {
-        expect(largestDifference, `${name} ${at} left the easing changed`).toBeLessThan(0.0002);
-      }
+      // browsers measured 0.00006 of the sound's size at most for a quiet
+      // song with Bass up. A cut is the cut from the first sample.
+      const { quietBoost, cut, cutThroughTheEasing } = measured.idle;
+      expect(quietBoost, `a quiet song with Bass at +12 dB ${at} left the easing changed`).toBeLessThan(0.0002);
+      expect(cut, `a loud song with Bass at -6 dB ${at} left the easing changed`).toBeLessThan(0.00001);
+      // The defect put back: a cut sent through the easing has part of its
+      // bass put back while the detector's gain is under 1.
+      expect(cutThroughTheEasing, `a cut sent through the easing ${at} came out changed`).toBeGreaterThan(0.05);
     }
   });
 }

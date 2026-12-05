@@ -126,20 +126,28 @@ when the turn-down is left out; and that no setting of the equalizer brings
 any pitch nearer the limiter than the quarter of the boost the turn-down
 leaves.
 
-The stage takes the room a player leaves off that turn-down. A song the
-player has turned down (its own volume slider, or a site that turns loud
-songs down) arrives with room over it, and turning it down again cost volume
-for nothing. So that the boosted bass still can't push the limiter, the bass
-that a boost adds eases off by itself when the whole sound would reach the
-limiter (`connectBassEase`): the sound ahead of the Bass band is taken off
-the sound behind it, and only that difference is scaled, by a level a
-compressor works out from the whole. The test plays the same kick drum and
-tone as a player at half volume or less hands them over, and at full volume,
-and checks in both browsers that the kicks take the tone down by less than
-with the equalizer flat; that the kicks still come out louder by about the
-Bass setting; that the same room used without the easing lets the kicks take
-the tone down again; and that the easing changes nothing where it has nothing
-to do (a quiet song, a Bass cut).
+For a Bass boost, the stage takes the room a site leaves off that turn-down.
+A song the site has turned down (YouTube turns loud songs down through the
+player's volume) arrives with room over it, and turning it down again cost
+volume for nothing. The YouTube engine works out YouTube's part of the
+player's volume from the volume slider's value, which YouTube's player
+gives; the listener's own slider is never counted, or its top half would
+stop changing the volume. Mid and Treble get none of the room. So that the
+boosted bass still doesn't push the limiter, the bass that a boost adds eases
+off by itself when the whole sound would reach the limiter
+(`connectBassEase`): the sound ahead of the Bass band is taken off the sound
+behind it, and only that difference is scaled, by a level a compressor works
+out from the whole. What the easing listens to is worked out from the
+settings (`bassEaseGains`), counting Reverb's dry part, Echo, Saturation and
+Pan but not Width or the reverb's tail, so the limiter still has the last
+word. The test plays the same kick drum and tone as a site that has turned
+the song down by half or more hands them over, and at full level, and checks
+in both browsers that the kicks take the tone down by 0.4 dB at most; that
+the kicks still come out louder by about the Bass setting; that the same
+room used without the easing lets the kicks take the tone down again, also
+for a kick on one side alone; that the easing changes nothing where it has
+nothing to do; and that a Bass cut is the cut from the first sample, where
+one sent through the easing is not.
 
 ## The audio suites
 

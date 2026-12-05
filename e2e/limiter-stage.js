@@ -13,7 +13,7 @@ const START = '  // ---- Limiter stage ----\n';
 const END = '  // ---- End of the limiter stage ----\n';
 // What the stage defines for the code around it and for the tests.
 const EXPORTS =
-  'return { BASS_EASE, EQUALIZER_TURN_DOWN, LIMITER, bassEaseListen, connectBassEase, connectLimiter, createLimiter, limiterFilter, limiterFilters, limiterHeadroom };';
+  'return { BASS_EASE, EQUALIZER_TURN_DOWN, LIMITER, bassEaseGains, connectBassEase, connectLimiter, createLimiter, limiterFilter, limiterFilters, limiterHeadroom };';
 
 // The stage's text in a file's source, comments included.
 function limiterStage(source, file) {

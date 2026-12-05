@@ -55,12 +55,13 @@ A limiter is always on and has no control. It only engages at extreme settings
 that would otherwise clip. Raising Bass, Mid or Treble turns the whole sound
 down first, by three quarters of the largest boost in dB, so that a boost
 gives the limiter hardly more to do. Without that, the limiter turned a loud
-song down at every bass hit. The room the player's own volume already leaves
-is taken off that turn-down: with the player at half volume, or a song the
-site has turned down by 6 dB, a boost of up to 8 dB costs no volume at all.
-A Bass boost also eases off by itself: when the whole sound would reach the
-limiter, only the bass that the boost adds steps back for a moment, and the
-rest of the song is left alone.
+song down at every bass hit. For a Bass boost, the room YouTube leaves when
+it turns a loud song down is taken off that turn-down: on a song YouTube has
+turned down by 6 dB, Bass up to +8 dB costs no volume at all. The listener's
+own volume slider is not counted, so it always does what it says. A Bass
+boost also eases off by itself: when the whole sound would reach the limiter,
+only the bass that the boost adds steps back for a moment, and the rest of
+the song is left alone.
 
 ### Presets
 

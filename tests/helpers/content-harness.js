@@ -213,6 +213,9 @@ class FakeAudioContext {
     node.start = () => {
       node.started = true;
     };
+    node.stop = () => {
+      node.stopped = true;
+    };
     this.constants.push(node);
     return node;
   }
@@ -229,7 +232,12 @@ class FakeAudioContext {
 async function createContentHarness(options = {}) {
   FakeAudioContext.instances = [];
   FakeAudioContext.mediaSourceError = options.mediaSourceError ?? null;
-  const html = options.withMedia === false ? '<body></body>' : '<body><audio id="media"></audio></body>';
+  // `player` puts the media inside an element like YouTube's player, whose
+  // getVolume() the test sets: the volume slider's value, 0 to 100.
+  const mediaHtml = options.player
+    ? '<div id="movie_player" class="html5-video-player"><audio id="media"></audio></div>'
+    : '<audio id="media"></audio>';
+  const html = options.withMedia === false ? '<body></body>' : `<body>${mediaHtml}</body>`;
   const dom = new JSDOM(`<!doctype html>${html}`, {
     url: options.url ?? 'https://www.youtube.com/watch?v=example',
     runScripts: 'outside-only'

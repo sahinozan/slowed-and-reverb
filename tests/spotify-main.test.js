@@ -255,24 +255,14 @@ describe('Spotify main-world audio engine', () => {
     }
   });
 
-  // A player that is turned down hands the song over with room over it, so
-  // an equalizer boost needs less of a turn-down, or none (see the limiter
-  // stage).
-  test("takes the room the player's volume leaves off the turn-down, and follows the volume", async () => {
+  // Spotify's web player doesn't turn songs down itself, and the listener's
+  // own volume slider is never counted as room for a boost: the turn-down
+  // stays, so the slider still does what it says (see the limiter stage).
+  test("keeps the turn-down whatever the player's volume, and sends a Bass cut past the easing", async () => {
     const harness = setup();
-    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, eqLow: 8, eqMid: 0, eqHigh: 0 };
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, pan: 0, eqLow: 8, eqMid: 0, eqHigh: 0 };
     const threshold = 10 ** (-2.5 / 20);
     const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-12, `${what}: ${actual}, expected ${expected}`);
-    const setVolume = async (volume) => {
-      harness.media.volume = volume;
-      harness.media.dispatchEvent(new harness.window.Event('volumechange'));
-      await settle();
-    };
-
-    // Before the engine has the player, its volume changes nothing.
-    await setVolume(0.9);
-    assert.equal(FakeAudioContext.instances.length, 0);
-    await setVolume(1);
 
     harness.apply(true, settings);
     harness.media.dispatchEvent(new harness.window.Event('playing'));
@@ -280,30 +270,32 @@ describe('Spotify main-world audio engine', () => {
     const context = FakeAudioContext.instances[0];
     const mixed = context.gains.find((node) => node.connections[0]?.target.type === 'splitter');
     const listen = context.filters[0].connections[1].target;
+    const added = context.filters[0].connections[0].target;
+    const [eased, plain] = added.connections[0].target.connections.map(({ target }) => target);
     assert.ok(mixed !== listen);
 
-    near(mixed.gain.value, 10 ** (-6 / 20), 'at full volume, Bass at +8 dB turns the sound down by 6 dB');
+    near(mixed.gain.value, 10 ** (-6 / 20), 'Bass at +8 dB turns the sound down by 6 dB');
     near(listen.gain.value, 10 ** (-6 / 20) / threshold, 'and the easing listens to the sound turned down');
+    assert.deepEqual([eased.gain.value, plain.gain.value], [1, 0], 'a boost goes through the easing');
 
-    await setVolume(0.5);
-    near(mixed.gain.value, 1, 'at half volume the player has left the room itself');
-    near(listen.gain.value, 1 / threshold, 'and the easing listens to the sound as it is');
-    assert.ok(mixed.gain.ramps.length > 0 && mixed.gain.ramps.at(-1).to === 1, 'the turn-down fades');
+    const changes = mixed.gain.ramps.length;
+    for (const volume of [0.5, 0.1, 1]) {
+      harness.media.volume = volume;
+      harness.media.dispatchEvent(new harness.window.Event('volumechange'));
+      await settle();
+      near(mixed.gain.value, 10 ** (-6 / 20), `with the player at ${volume}`);
+    }
+    assert.equal(mixed.gain.ramps.length, changes, "the player's volume changes nothing");
 
-    await setVolume(1);
-    near(mixed.gain.value, 10 ** (-6 / 20), 'and at full volume all of it again');
-
-    // A Bass cut is never eased.
     harness.apply(true, { ...settings, eqLow: -6 });
     await settle();
-    assert.equal(listen.gain.value, 0);
+    assert.deepEqual([listen.gain.value, eased.gain.value, plain.gain.value], [0, 0, 1], 'a cut goes past it');
 
-    // With the effect off, the player's volume changes nothing.
-    harness.apply(false, settings);
+    // Pan puts one side of the sound onto the other, so the easing listens
+    // to twice as much with the sound panned all the way.
+    harness.apply(true, { ...settings, pan: 100 });
     await settle();
-    const changes = [mixed.gain.ramps.length, listen.gain.ramps.length];
-    await setVolume(0.5);
-    assert.deepEqual([mixed.gain.ramps.length, listen.gain.ramps.length], changes);
+    near(listen.gain.value, (2 * 10 ** (-6 / 20)) / threshold, 'panned all the way');
   });
 
   test('keeps the graph attached and returns it to bypass when disabled', async () => {
