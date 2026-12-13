@@ -34,7 +34,7 @@
     "version:set": "node scripts/version-set.js"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.65.2",
     "adm-zip": "0.6.1",
     "eslint": "10.16.0",
     "jsdom": "31.0.1",
