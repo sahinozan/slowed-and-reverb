@@ -1,1 +1,47 @@
-[]
+[
+  {
+    "advisory": "GHSA-2xp8-p559-r942",
+    "package": "css-what",
+    "versions": [
+      "6.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, only lints this repository's built HTML and queries the hardcoded 'script' selector, never untrusted or deeply nested selectors. No fixed cheerio or cheerio-select release exists yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-4x64-245j-54h4",
+    "package": "css-what",
+    "versions": [
+      "6.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, only lints this repository's built HTML with the hardcoded 'script' selector and never calls css-what.stringify() to emit CSS. No fixed cheerio or cheerio-select release exists yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-9j36-46c5-8qff",
+    "package": "css-what",
+    "versions": [
+      "6.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, only lints this repository's built HTML with the hardcoded 'script' selector and never calls css-what to serialize deeply nested selector ASTs. No fixed cheerio or cheerio-select release exists yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-c859-jr93-m5j4",
+    "package": "minimatch",
+    "versions": [
+      "10.2.6"
+    ],
+    "reason": "web-ext's FileFilter calls multimatch, which calls minimatch.match() and never minimatch.escape(), using only built-in ignore patterns and this repository's build paths. No multimatch release accepts minimatch 11 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-g3hv-75wg-m249",
+    "package": "minimatch",
+    "versions": [
+      "10.2.6"
+    ],
+    "reason": "The slow path needs optimizationLevel 2 or more, which neither web-ext nor multimatch sets, and all patterns come from web-ext's defaults and this repository. The fix is in minimatch 11, which multimatch does not accept yet.",
+    "reviewBy": "2027-03-15"
+  }
+]
