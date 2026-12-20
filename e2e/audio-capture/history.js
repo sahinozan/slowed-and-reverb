@@ -73,8 +73,8 @@ const HISTORY = [
     check: 'transitions',
     sites: ['youtube', 'spotify'],
     mutations: [
-      ...straightChanges('youtube-main.js', 'param, value', 'audioContext.currentTime'),
-      ...straightChanges('spotify-main.js', 'context, param, value', 'context.currentTime')
+      ...straightChanges('youtube-main.js', 'param, value, wait = 0', 'audioContext.currentTime'),
+      ...straightChanges('spotify-main.js', 'context, param, value, wait = 0', 'context.currentTime')
     ],
     // A value set straight away clicks as loudly as the wave is far from 0
     // at that instant, so one change can come out small: in 23 Chromium

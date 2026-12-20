@@ -89,12 +89,190 @@ describe('content script audio processing', () => {
     assert.equal(context.gains[6].gain.value, 10 ** (-3 / 20));
     assert.equal(context.panners[0].pan.value, -0.25);
     assert.equal(context.waveShapers[0].curve.length, 1024);
+    // The Bass boost's easing is connected first, so its detector comes
+    // before the limiter: see the limiter stage.
     assert.deepEqual(
-      ['threshold', 'knee', 'ratio', 'attack', 'release'].map(
-        (key) => context.compressors[0][key].value
-      ),
-      [-3, 3, 20, 0.003, 0.25]
+      context.compressors.map((node) => ['threshold', 'knee', 'ratio', 'attack', 'release'].map((key) => node[key].value)),
+      [
+        [0, 0, 20, 0.01, 1],
+        [-3, 3, 20, 0.003, 0.25]
+      ]
     );
+    // What the easing listens to: the sound as loud as it will reach the
+    // limiter, against the level it is held under (-2.5 dB). The dry part
+    // at 0.85, half of the echo's 0.2, Saturation's 0.18, and what a
+    // quarter turn of Pan puts from one side onto the other.
+    const listen = context.filters[0].connections[1].target;
+    const panned = 10 ** (-3 / 20) * (1 + Math.sin(Math.PI / 8));
+    const threshold = 10 ** (-2.5 / 20);
+    const expected = (panned * (0.85 + 0.2 / 2)) / (1 - (0.18 * panned) / threshold) / threshold;
+    assert.ok(Math.abs(listen.gain.value - expected) < 1e-12, `the easing listens at ${listen.gain.value}, expected ${expected}`);
+  });
+
+  // YouTube turns a loud song down through the player's volume, so the song
+  // arrives with room over it and a Bass boost needs less of a turn-down, or
+  // none (see the limiter stage). The player's volume also holds the
+  // listener's own slider, whose value YouTube's player gives: what is left
+  // is YouTube's part.
+  test("takes the room YouTube's own turn-down leaves a Bass boost, and follows it", async (t) => {
+    const harness = await createContentHarness({ player: true });
+    t.after(() => close(harness));
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, pan: 0, eqLow: 8, eqMid: 0, eqHigh: 0 };
+    const { media, window } = harness;
+    let slider = 100;
+    window.document.getElementById('movie_player').getVolume = () => slider;
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+    const { context } = harness;
+    const mixed = context.gains[6];
+    const listen = context.filters[0].connections[1].target;
+    const threshold = 10 ** (-2.5 / 20);
+    const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-12, `${what}: ${actual}, expected ${expected}`);
+    // The listener's slider at `to` and YouTube's own turn-down at `site`,
+    // and the change plays out.
+    const setVolume = (to, site) => {
+      slider = to;
+      media.volume = (to / 100) * site;
+      media.dispatchEvent(new window.Event('volumechange'));
+      const at = context.currentTime;
+      FakeAudioContext.advance(1);
+      return at;
+    };
+
+    near(mixed.gain.value, 10 ** (-6 / 20), 'a song YouTube leaves alone: Bass at +8 dB turns the sound down by 6 dB');
+    near(listen.gain.value, 10 ** (-6 / 20) / threshold, 'and the easing listens to the sound turned down');
+
+    const at = setVolume(100, 0.5);
+    near(mixed.gain.value, 1, 'a song YouTube has turned down by half has the room already');
+    near(listen.gain.value, 1 / threshold, 'and the easing listens to the sound as it is');
+    // Faded like any other change, it starts 20 ms ahead and takes 25 ms,
+    // and the turn-down a further 20 ms later: the easing holds the sound
+    // back that long.
+    assert.deepEqual(ramps(listen.gain).at(-1), { to: 1 / threshold, endTime: Math.round((at + 0.045) * 1000) / 1000 });
+    assert.deepEqual(ramps(mixed.gain).at(-1), { to: 1, endTime: Math.round((at + 0.065) * 1000) / 1000 });
+    assert.ok(largestStep(mixed.gain, at, at + 0.1) < 0.05, 'the turn-down fades');
+
+    setVolume(100, 0.75);
+    near(mixed.gain.value, 10 ** (-(6 + 20 * Math.log10(0.75)) / 20), 'turned down by a quarter: what the room does not cover is taken off');
+    setVolume(100, 1);
+    near(mixed.gain.value, 10 ** (-6 / 20), 'and the next song, left alone, all of it again');
+
+    // The listener's own slider is never counted as room: the turn-down
+    // stays where it is, so the slider still does what it says. Counted, the
+    // sound stayed as loud from half way up as at the top.
+    for (const to of [50, 20, 3, 100]) {
+      setVolume(to, 1);
+      near(mixed.gain.value, 10 ** (-6 / 20), `with the slider at ${to} and a song left alone`);
+      setVolume(to, 0.5);
+      near(mixed.gain.value, 1, `with the slider at ${to} and a song turned down by half`);
+    }
+    // A slider at 0 says nothing about YouTube's part.
+    setVolume(0, 0.5);
+    near(mixed.gain.value, 10 ** (-6 / 20), 'with the slider at 0');
+    setVolume(100, 0.5);
+
+    // With the effect off, the player's volume changes nothing.
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: false });
+    const changes = [mixed.gain.ramps.length, listen.gain.ramps.length];
+    setVolume(100, 1);
+    assert.deepEqual([mixed.gain.ramps.length, listen.gain.ramps.length], changes);
+  });
+
+  test("counts no room where YouTube's player doesn't give the slider's value", async (t) => {
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, pan: 0, eqLow: 8, eqMid: 0, eqHigh: 0 };
+    const players = [
+      ['no player around the media', false, undefined],
+      ['a player without the call', true, undefined],
+      ['a call that fails', true, () => { throw new Error('gone'); }],
+      ['a call that gives nothing', true, () => undefined],
+      ['a value over 100', true, () => 250],
+      ['a value that is no number', true, () => 'loud']
+    ];
+    for (const [name, player, getVolume] of players) {
+      const harness = await createContentHarness({ player });
+      t.after(() => close(harness));
+      if (getVolume) harness.window.document.getElementById('movie_player').getVolume = getVolume;
+      harness.media.volume = 0.5;
+      await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+      const mixed = harness.context.gains[6];
+      assert.ok(Math.abs(mixed.gain.value - 10 ** (-6 / 20)) < 1e-12, `${name}: the sound is turned down by ${-20 * Math.log10(mixed.gain.value)} dB`);
+    }
+  });
+
+  // Only the Bass boost eases off by itself, so Mid and Treble keep the
+  // whole turn-down whatever room there is. Given the room too, a boosted
+  // note in their band took the rest of the song down by 3 dB.
+  test("gives Mid and Treble none of the room YouTube's turn-down leaves", async (t) => {
+    const harness = await createContentHarness({ player: true });
+    t.after(() => close(harness));
+    harness.window.document.getElementById('movie_player').getVolume = () => 100;
+    harness.media.volume = 0.5;
+    const flat = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, pan: 0, eqLow: 0, eqMid: 0, eqHigh: 0 };
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...flat, eqMid: 8 }, enabled: true });
+    const mixed = harness.context.gains[6];
+    const near = (expected, what) => assert.ok(Math.abs(mixed.gain.value - expected) < 1e-12, `${what}: ${mixed.gain.value}, expected ${expected}`);
+    near(10 ** (-6 / 20), 'Mid at +8 dB');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...flat, eqHigh: 8 }, enabled: true });
+    near(10 ** (-6 / 20), 'Treble at +8 dB');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...flat, eqLow: 8, eqHigh: 4 }, enabled: true });
+    near(10 ** (-3 / 20), 'Bass at +8 dB with Treble at +4 dB');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...flat, eqLow: 8 }, enabled: true });
+    near(1, 'Bass at +8 dB alone');
+  });
+
+  // The easing's gain is under 1 while its detector starts and for a second
+  // after it has eased a boost, which put back part of the bass a cut takes
+  // out. So what a cut changes goes past the easing.
+  test('sends a Bass cut past the easing, and a boost through it', async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, pan: 0, eqLow: 6, eqMid: 0, eqHigh: 0 };
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+    const { context } = harness;
+    const listen = context.filters[0].connections[1].target;
+    // The added bass waits, then goes through the easing or past it.
+    const added = context.filters[0].connections[0].target;
+    const [eased, plain] = added.connections[0].target.connections.map(({ target }) => target);
+    const gains = () => [listen.gain.value > 0, eased.gain.value, plain.gain.value];
+    assert.deepEqual(gains(), [true, 1, 0], 'a boost is eased');
+
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...settings, eqLow: -6 }, enabled: true });
+    assert.deepEqual(gains(), [false, 0, 1], 'a cut is not');
+    // Faded, like the Bass setting itself.
+    assert.deepEqual(ramps(plain.gain).at(-1).to, 1);
+    assert.ok(largestStep(plain.gain, context.currentTime - 1, context.currentTime - 0.9) < 0.05, 'the change fades');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...settings, eqLow: 0, eqHigh: 12 }, enabled: true });
+    assert.deepEqual(gains(), [false, 0, 1], 'nor is another band');
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings, enabled: true });
+    assert.deepEqual(gains(), [true, 1, 0], 'a boost is eased again');
+
+    // Pan puts one side of the sound onto the other, so the easing listens
+    // to twice as much with the sound panned all the way.
+    const centered = listen.gain.value;
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: { ...settings, pan: 100 }, enabled: true });
+    assert.ok(Math.abs(listen.gain.value - 2 * centered) < 1e-12, `panned: ${listen.gain.value}, centered: ${centered}`);
+  });
+
+  // A source that is playing keeps itself and what follows it alive, so the
+  // easing's steady signal kept the nodes of every player YouTube removed.
+  test("stops the easing's steady signal for a removed player, and starts one when it comes back", async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    const { context, media, window } = harness;
+    const source = context.sources[0];
+    const [first] = context.constants;
+    assert.deepEqual([context.constants.length, first.started, first.stopped], [1, true, undefined]);
+
+    media.remove();
+    await waitFor(() => source.connections.length === 0);
+    assert.equal(first.stopped, true);
+    assert.equal(first.connections.length, 0);
+
+    window.document.body.appendChild(media);
+    await waitFor(() => source.connections.length > 0);
+    const [, second] = context.constants;
+    assert.deepEqual([context.constants.length, second.started, second.stopped], [2, true, undefined]);
+    assert.equal(second.connections.length, 1);
   });
 
   test('fades settings instead of switching them', async (t) => {
