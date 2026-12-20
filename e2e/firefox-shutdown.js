@@ -417,7 +417,7 @@ async function expectEffectOff(pages) {
 // a change of its own with a silent gap, which was heard as a skip each time.
 test('keeps the effect speed through Spotify resetting the player in Firefox', async () => {
   const page = await openPlayingFixture('spotify');
-  assert.equal(await browser.installExtension(extensionDir), EXTENSION_ID);
+  assert.equal((await browser.installExtension(extensionDir)).id, EXTENSION_ID);
   await turnOn(page, 'spotify');
   await expectPlayback(page, 'spotify', true, 5_000);
 
@@ -466,7 +466,7 @@ test('puts the audio back when the extension is turned off or removed in Firefox
     spotify: await openPlayingFixture('spotify')
   };
 
-  assert.equal(await browser.installExtension(extensionDir), EXTENSION_ID);
+  assert.equal((await browser.installExtension(extensionDir)).id, EXTENSION_ID);
   await turnOnEverywhere(pages);
   await setExtensionEnabled(false);
   await expectEffectOff(pages);
@@ -530,12 +530,12 @@ const UPDATES = [
 for (const [update, rollback] of UPDATES) {
   test(`asks for a Spotify reload when ${update} leaves the old engine in the page`, async () => {
     const [older, newer] = prepareUpdate('spotify', rollback);
-    assert.equal(await browser.installExtension(older), EXTENSION_ID);
+    assert.equal((await browser.installExtension(older)).id, EXTENSION_ID);
     const page = await openPlayingFixture('update');
     await turnOn(page, 'spotify-registered');
     await expectPlayback(page, 'spotify', true, 5_000);
 
-    assert.equal(await browser.installExtension(newer), EXTENSION_ID);
+    assert.equal((await browser.installExtension(newer)).id, EXTENSION_ID);
     await expectPlayback(page, 'spotify', false, 2_000);
     await setExtensionEnabled(false);
     await setExtensionEnabled(true);
@@ -579,12 +579,12 @@ for (const [update, rollback] of UPDATES) {
 for (const [update, rollback] of UPDATES) {
   test(`asks for a YouTube reload when ${update} leaves the old engine in the page`, async () => {
     const [older, newer] = prepareUpdate('youtube', rollback);
-    assert.equal(await browser.installExtension(older), EXTENSION_ID);
+    assert.equal((await browser.installExtension(older)).id, EXTENSION_ID);
     const page = await openPlayingFixture('youtube-update');
     await turnOn(page, 'youtube');
     await expectPlayback(page, 'youtube', true, 5_000);
 
-    assert.equal(await browser.installExtension(newer), EXTENSION_ID);
+    assert.equal((await browser.installExtension(newer)).id, EXTENSION_ID);
     await expectPlayback(page, 'youtube', false, 2_000);
 
     // The same injection as when the popup opens, then turning the effect on.
@@ -622,7 +622,7 @@ for (const [update, rollback] of UPDATES) {
 // popup.js). Firefox's popup can't be opened here, so this checks the wait
 // itself.
 test('ends a script injection that waits for a page once the page has loaded or been replaced in Firefox', async () => {
-  assert.equal(await browser.installExtension(extensionDir), EXTENSION_ID);
+  assert.equal((await browser.installExtension(extensionDir)).id, EXTENSION_ID);
   const page = await browser.newPage();
   await page.goto(`${server.url}?injection`);
   const ask = async (site, state) => {
