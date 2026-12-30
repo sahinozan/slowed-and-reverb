@@ -7,6 +7,11 @@ the files you changed need. Setup is in [CONTRIBUTING.md](../CONTRIBUTING.md).
 The commands that use Firefox start the installed one; set `FIREFOX_BIN` for a
 Firefox somewhere else.
 
+CI runs the browser tests on Ubuntu and on Windows, in three parts side by side
+on each: the extension's tests (`test:e2e` and `test:firefox`), `test:ui` in
+Chromium, and `test:ui` in Firefox. The required check passes only when every
+part has.
+
 ## The unit tests
 
 `npm test` runs the real extension scripts against deterministic browser,

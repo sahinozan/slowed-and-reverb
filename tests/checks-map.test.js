@@ -104,7 +104,9 @@ describe('the map of which checks a change needs', () => {
       const { job, run } = map.checks[name];
       const text = new RegExp(`^ {2}${job}:\\n[\\s\\S]*?(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(ciWorkflow)?.[0];
       assert.ok(text, `ci.yml has no ${job} job`);
-      for (const command of run) assert.match(text, new RegExp(`^ {8}run: ${command}$`, 'm'), `${job} doesn't run ${command}`);
+      // test:ui may run in one browser at a time; tests/ci-workflow.test.js
+      // checks that every browser has its turn.
+      for (const command of run) assert.match(text, new RegExp(`^ {8}run: ${command}(?: -- --project=\\w+)?$`, 'm'), `${job} doesn't run ${command}`);
     }
     // The checks a workflow of its own runs name a workflow that is there.
     const own = Object.entries(map.checks).filter(([, check]) => check.by === 'workflow');

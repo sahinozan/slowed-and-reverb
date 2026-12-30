@@ -9,7 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
-const { POLICY_VERSION } = require('../scripts/classify-ci-changes');
+const { BROWSER_JOB, POLICY_VERSION, readMap } = require('../scripts/classify-ci-changes');
+const uiConfig = require('../playwright.ui.config');
 
 const { gitFixtureEnv } = require('./helpers/git-fixture');
 const { root } = require('./helpers/load-script');
@@ -23,6 +24,29 @@ function jobText(name) {
   const match = new RegExp(`^ {2}${name}:\\n[\\s\\S]*?(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(workflow);
   assert.ok(match, `no ${name} job`);
   return match[0];
+}
+
+// The text of each of a job's steps.
+const jobSteps = (job) => job.split(/\n(?= {6}- name: )/).slice(1);
+
+// The commands checks.json gives the browser job, with test:ui once for each
+// browser its configuration has.
+function browserCommands(browsers) {
+  const commands = Object.values(readMap().checks).filter((check) => check.job === BROWSER_JOB).flatMap((check) => check.run);
+  return [...new Set(commands)]
+    .flatMap((command) => (command === 'npm run test:ui' ? browsers.map((name) => `${command} -- --project=${name}`) : command))
+    .sort();
+}
+
+// The test commands the browser job runs on each system, one entry for each
+// time a part runs it. A step whose condition isn't one part's runs in all.
+function partCommands(job) {
+  const steps = jobSteps(job).flatMap((step) => {
+    const command = /^ {8}run: (npm run test:.*)$/m.exec(step)?.[1];
+    return command ? { command, part: /^ {8}if: matrix\.part == '([\w-]+)'$/m.exec(step)?.[1] } : [];
+  });
+  const parts = /^ {8}part: \[(.*)\]$/m.exec(job)?.[1].split(', ') ?? [];
+  return parts.flatMap((part) => steps.filter((step) => (step.part ?? part) === part).map((step) => step.command)).sort();
 }
 
 // The run: | block of the step with this id, without its indentation.
@@ -153,37 +177,63 @@ describe('CI workflow structure', () => {
     assert.match(gate, /REPOSITORY_RESULT: \$\{\{ needs\.repository-checks\.result \}\}/);
   });
 
-  test('the browser job runs the extension, Firefox, popup layout and website tests', () => {
+  // Each part of the job has a runner of its own on each system, so a command
+  // no part runs would go unnoticed: every part would still pass.
+  test('the parts of the browser job run each of its commands once on each system, and test:ui once in each browser', () => {
     const job = jobText('browser-smoke');
-    for (const command of ['npm run test:e2e', 'npm run test:firefox', 'npm run test:ui']) {
-      assert.match(job, new RegExp(`^ {8}run: ${command}$`, 'm'), command);
+    const expected = browserCommands(uiConfig.projects.map(({ name }) => name));
+    assert.deepEqual(partCommands(job), expected);
+    assert.doesNotMatch(job, /^ {8}exclude:/m);
+    // A command that failed has to fail its part, and so the job.
+    assert.doesNotMatch(job, /^ {4}continue-on-error:/m);
+    for (const step of jobSteps(job).filter((text) => text.includes('npm run test:'))) assert.doesNotMatch(step, /continue-on-error/);
+
+    // A part, a command or a browser left out is found, and so is a command
+    // that runs in the wrong part, in every part or in one that isn't there.
+    const [, parts] = /^ {8}part: \[(.*)\]$/m.exec(job);
+    const conditions = [...new Set(job.match(/^ {8}if: matrix\.part == '[\w-]+'\n(?= {8}(?:env:\n.*\n {8})?run: npm run test:)/gm))];
+    assert.equal(conditions.length, parts.split(', ').length);
+    const broken = [
+      ...parts.split(', ').map((part) => [`[${parts}]`, `[${parts.split(', ').filter((other) => other !== part).join(', ')}]`]),
+      ...expected.map((command) => [`        run: ${command}\n`, '        run: true\n']),
+      ['--project=firefox', '--project=chromium'],
+      ['npm run test:ui -- --project=chromium', 'npm run test:ui'],
+      ...conditions.flatMap((condition) => [
+        [condition, ''],
+        [condition, "        if: matrix.part == 'pages'\n"]
+      ])
+    ];
+    for (const [from, to] of broken) {
+      const changed = job.replace(from, to);
+      assert.notEqual(changed, job, from);
+      assert.notDeepEqual(partCommands(changed), expected, `${from} → ${to}`);
     }
+    assert.notDeepEqual(partCommands(job), browserCommands(['chromium', 'firefox', 'webkit']));
   });
 
-  // Firefox plays the website's demo only through a sound device: the Ubuntu
-  // job must start one before the website tests and run the playing tests in
-  // both engines; only Windows, which has none, may leave them out of Gecko.
+  // Firefox plays the website's demo only through a sound device: on Ubuntu
+  // its part must start one before the website tests and run the playing
+  // tests; only Windows, which has none, may leave them out of Gecko.
   test("the browser job plays the website's demo in Firefox on Ubuntu, through a null sink", () => {
     const job = jobText('browser-smoke');
     assert.match(job, / {8}include:\n {10}- os: ubuntu-latest\n {12}firefox-playback: run\n {10}- os: windows-latest\n {12}firefox-playback: omit\n/);
     assert.equal(job.match(/firefox-playback: /g).length, 2);
 
-    const steps = job.split(/\n(?= {6}- name: )/);
+    const steps = jobSteps(job);
     const index = (pattern) => {
       const found = steps.findIndex((step) => pattern.test(step));
       assert.notEqual(found, -1, String(pattern));
       return found;
     };
     const sink = steps[index(/- name: Start a PulseAudio null sink/)];
-    assert.match(sink, /^ {8}if: runner\.os == 'Linux'$/m);
+    assert.match(sink, /^ {8}if: runner\.os == 'Linux' && matrix\.part == 'pages-firefox'$/m);
     assert.match(sink, /^ {8}timeout-minutes: \d+$/m);
     assert.match(sink, /pactl load-module module-null-sink sink_name=site_demo/);
     assert.match(sink, /pactl set-default-sink site_demo/);
-    const ui = steps[index(/run: npm run test:ui$/m)];
+    const ui = steps[index(/run: npm run test:ui -- --project=firefox$/m)];
     assert.match(ui, /^ {10}SLOWED_REVERB_UI_FIREFOX_PLAYBACK: \$\{\{ matrix\.firefox-playback \}\}$/m);
-    assert.doesNotMatch(ui, /^ {8}if:/m);
-    assert.ok(index(/run: npm run test:firefox$/m) < index(/Start a PulseAudio null sink/));
-    assert.ok(index(/Start a PulseAudio null sink/) < index(/run: npm run test:ui$/m));
+    assert.match(ui, /^ {8}if: matrix\.part == 'pages-firefox'$/m);
+    assert.ok(index(/Start a PulseAudio null sink/) < index(/run: npm run test:ui -- --project=firefox$/m));
     assert.equal(workflow.match(/SLOWED_REVERB_UI_FIREFOX_PLAYBACK/g).length, 1);
   });
 
@@ -193,14 +243,13 @@ describe('CI workflow structure', () => {
   test("the browser job takes Ubuntu's packages from Ubuntu's archive before installing any", () => {
     // The first step that uses APT, read from its lines that aren't comments:
     // apt-get itself, or Playwright installing the browser's libraries.
-    const steps = (job) => job.split(/\n(?= {6}- name: )/);
     const usesApt = (step) =>
       step
         .split('\n')
         .filter((line) => !/^\s*#/.test(line))
         .some((line) => /\bapt-get\b|playwright install(?:-deps| [^\n]*--with-deps)/.test(line));
     const order = (job) => {
-      const all = steps(job);
+      const all = jobSteps(job);
       return {
         archive: all.findIndex((step) => /^ {8}run: bash scripts\/ci-package-downloads\.sh$/m.test(step)),
         apt: all.findIndex(usesApt),
