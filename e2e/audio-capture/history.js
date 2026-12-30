@@ -17,6 +17,8 @@
 //     because the old route no longer exists.
 // `browsers` lists where the defect was heard; a control runs only there.
 // `sites` lists the engines it was put back into, each checked on its own.
+// `changes` picks the changes of settings a `transitions` control makes
+// (CHANGES in regression.js), so it doesn't sit through the rest of them.
 // `expect` lists the problems it must cause in each of them ({ code,
 // during }: the problem's message names the action or steady stretch where
 // it was heard, or one of a list of them).
@@ -71,6 +73,7 @@ const HISTORY = [
     kind: 'narrow',
     browsers: both,
     check: 'transitions',
+    changes: ['overlapping changes', 'turn off', 'turn on'],
     sites: ['youtube', 'spotify'],
     mutations: [
       ...straightChanges('youtube-main.js', 'param, value', 'audioContext.currentTime'),
@@ -106,6 +109,7 @@ const HISTORY = [
     note: 'Never shipped. It is what the engines would do if every change of speed were made at once, as the changes away from normal speed are.',
     browsers: ['firefox'],
     check: 'transitions',
+    changes: ['speed 1.1, across normal speed', 'speed 1, landing beside normal speed from above', 'speed 0.9, back across normal speed'],
     sites: ['youtube', 'spotify'],
     mutations: [
       {
@@ -140,6 +144,7 @@ const HISTORY = [
     note: 'In every version before the engines landed beside normal speed. No commit is named because this control came with the fix.',
     browsers: ['firefox'],
     check: 'transitions',
+    changes: ['speed 1, landing beside normal speed'],
     sites: ['youtube', 'spotify'],
     mutations: [
       {
@@ -189,7 +194,8 @@ const HISTORY = [
     kind: 'exact',
     note: 'The first of its two fixes; the silence deadline it also fixed is left as it is today.',
     browsers: both,
-    check: 'overlapping changes',
+    check: 'transitions',
+    changes: ['overlapping changes'],
     sites: ['youtube', 'spotify'],
     mutations: [startFromNow('youtube-main.js'), startFromNow('spotify-main.js')],
     expect: [{ code: 'click', during: 'during overlapping changes' }]
