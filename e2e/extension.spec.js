@@ -358,6 +358,30 @@ test("answers Spotify's turn-on with the effect running on a playing song", asyn
   const again = await update(true);
   expect(again).toMatchObject({ success: true, processingActive: true, pending: false });
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+
+  // The song starting again is no news to the background script. The one
+  // report is of the effect turned off after it.
+  await extension.serviceWorker.evaluate(() => {
+    globalThis.reports = [];
+    chrome.runtime.onMessage.addListener((message) => {
+      if (message.type === 'CONTENT_STATE_CHANGED') globalThis.reports.push(message.enabled);
+    });
+  });
+  await page.evaluate(async () => {
+    const player = document.getElementById('player');
+    for (let count = 0; count < 3; count++) {
+      player.pause();
+      const playing = new Promise((resolve) => {
+        player.addEventListener('playing', resolve, { once: true });
+      });
+      await player.play();
+      await playing;
+    }
+  });
+  await update(false);
+  await expect
+    .poll(() => extension.serviceWorker.evaluate(() => globalThis.reports))
+    .toEqual([false]);
 });
 
 async function playLooped(page) {

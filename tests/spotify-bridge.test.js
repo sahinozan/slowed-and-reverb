@@ -12,7 +12,8 @@ const {
   waitFor
 } = require('./helpers/browser-api');
 const { FakeAudioContext, releasedAs } = require('./helpers/content-harness');
-const { root } = require('./helpers/load-script');
+const { loadScript, root } = require('./helpers/load-script');
+const { createPopupHarness } = require('./helpers/popup-harness');
 
 const { version: VERSION } = JSON.parse(fs.readFileSync(`${root}/extension/manifest.json`, 'utf8'));
 const bridgeSource = fs.readFileSync(`${root}/extension/spotify-bridge.js`, 'utf8');
@@ -273,6 +274,257 @@ describe('Spotify isolated bridge', () => {
       assert.deepEqual({ ...state }, { enabled: false, blocked: true, blockReason: 'outdated' });
     });
   }
+});
+
+// The bridge next to the real background script, with a test in the engine's
+// place. `remembered` is what the background script has stored for the tab.
+const TAB = { id: 7, url: 'https://open.spotify.com/' };
+
+function openReportingTab(t, { remembered, backgroundAnswers = true } = {}) {
+  const dom = new JSDOM('<!doctype html><body></body>', {
+    url: TAB.url,
+    runScripts: 'outside-only'
+  });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const background = createBrowserApi({
+    activeTab: TAB,
+    grantedOrigins: ['https://open.spotify.com/*'],
+    session: remembered && {
+      'tabState:7': { origin: 'https://open.spotify.com', ...remembered }
+    },
+    onTabMessage: (_tabId, message) => dispatchRuntimeMessage(page.events.runtimeMessage, message)
+  });
+  loadScript('extension/background.js', { chrome: background.api });
+
+  const tab = { background, backgroundHears: true };
+  const page = createBrowserApi({
+    async onRuntimeMessage(message) {
+      if (!tab.backgroundHears) throw new Error('Receiving end does not exist.');
+      if (!backgroundAnswers) return new Promise(() => {});
+      return dispatchRuntimeMessage(background.events.runtimeMessage, message, { id: 'example', tab: TAB });
+    }
+  });
+  window.chrome = page.api;
+  window.postMessage = () => {};
+  const fromEngine = async (data) => {
+    window.dispatchEvent(new window.MessageEvent('message', {
+      data: { channel: 'SLOWED_REVERB_SPOTIFY', version: VERSION, ...data },
+      source: window
+    }));
+    await flushPromises();
+  };
+  Object.assign(tab, {
+    api: page.api,
+    ready: () => fromEngine({ type: 'READY', bridgeCheck: true }),
+    status: (state = {}) =>
+      fromEngine({
+        type: 'STATUS',
+        playerDetected: true,
+        effectsUnavailable: false,
+        processingActive: false,
+        ...state
+      }),
+    // The reports since this was last asked.
+    reports: () =>
+      page.calls.runtimeMessages
+        .splice(0)
+        .filter(({ type }) => type === 'CONTENT_STATE_CHANGED')
+        .map(({ enabled, processingActive }) => ({ enabled, processingActive })),
+    send: (message) => dispatchRuntimeMessage(page.events.runtimeMessage, message),
+    // A change from the popup, which the engine then answers with `status`.
+    async change(enabled, settings, status) {
+      const answer = dispatchRuntimeMessage(
+        background.events.runtimeMessage,
+        { type: 'APPLY_TO_TAB', tabId: TAB.id, url: TAB.url, enabled, settings },
+        { id: 'example', url: 'chrome-extension://example/popup.html' }
+      );
+      await flushPromises();
+      await tab.status(status);
+      // Without the engine's answer the bridge waits a second for it.
+      return Promise.race([answer, flushPromises().then(() => 'still waiting')]);
+    },
+    showAgain(persisted) {
+      const event = new window.Event('pageshow');
+      Object.defineProperty(event, 'persisted', { value: persisted });
+      window.dispatchEvent(event);
+    },
+    record: () => background.session.data['tabState:7']
+  });
+  window.eval(bridgeSource);
+  return tab;
+}
+
+const OFF = { enabled: false, processingActive: false };
+const WAITING = { enabled: true, processingActive: false };
+const PLAYING = { enabled: true, processingActive: true };
+
+// Each report starts the background script when the browser has stopped it.
+describe('Spotify reports to the background script', () => {
+  test('come once for a tab where the effect was never used, and its record keeps the popup from turning it on', async (t) => {
+    const tab = openReportingTab(t);
+    await tab.ready();
+    await tab.status({ playerDetected: false });
+    await flushPromises();
+    assert.deepEqual(tab.reports(), [OFF]);
+    // The player is made, and songs, seeks and pauses follow.
+    for (let count = 0; count < 5; count++) await tab.status();
+    assert.deepEqual(tab.reports(), []);
+
+    assert.equal(tab.record().enabled, false);
+    const popup = await createPopupHarness({
+      activeTab: TAB,
+      grantedOrigins: ['https://open.spotify.com/*'],
+      session: tab.background.session.data,
+      onTabMessage: (_tabId, message) => tab.send(message)
+    });
+    t.after(() => popup.dom.window.close());
+    assert.equal(popup.window.document.getElementById('power-toggle').checked, false);
+    assert.equal(popup.window.document.getElementById('power-toggle').disabled, false);
+    assert.deepEqual(popup.calls.tabMessages.filter(({ message }) => message.type === 'UPDATE_AUDIO'), []);
+  });
+
+  test("don't come for a page loaded where the effect is remembered as off", async (t) => {
+    const tab = openReportingTab(t, { remembered: { enabled: false, settings: SETTINGS } });
+    await tab.ready();
+    await tab.status({ playerDetected: false });
+    await tab.status();
+    assert.deepEqual(tab.reports(), []);
+    assert.equal(tab.record().enabled, false);
+    assert.equal(tab.record().settings.speed, SETTINGS.speed);
+  });
+
+  test('come for each change of an effect that is on, and not for songs or settings in between', async (t) => {
+    const tab = openReportingTab(t);
+    await tab.ready();
+    await tab.status();
+    tab.reports();
+
+    const waiting = await tab.change(true, SETTINGS, { playerDetected: false });
+    assert.equal(waiting.pending, true);
+    assert.deepEqual(tab.reports(), [WAITING]);
+    assert.match(tab.background.calls.icons.at(-1).path[16], /icon16-off\.png$/);
+    // The popup words these differently, so each is news to it.
+    await tab.status();
+    assert.deepEqual(tab.reports(), [WAITING]);
+    await tab.status({ effectsUnavailable: true });
+    assert.deepEqual(tab.reports(), [WAITING]);
+
+    await tab.status({ processingActive: true });
+    assert.deepEqual(tab.reports(), [PLAYING]);
+    assert.match(tab.background.calls.icons.at(-1).path[16], /icon16\.png$/);
+    for (let count = 0; count < 5; count++) await tab.status({ processingActive: true });
+    // The status that answers a change of the settings is no news either, and
+    // the background script stores the settings it sent.
+    const stepped = await tab.change(true, { ...SETTINGS, reverb: 41 }, { processingActive: true });
+    assert.equal(stepped.processingActive, true);
+    assert.deepEqual(tab.reports(), []);
+    assert.equal(tab.record().settings.reverb, 41);
+
+    const off = await tab.change(false, SETTINGS);
+    assert.equal(off.enabled, false);
+    assert.deepEqual(tab.reports(), [OFF]);
+    await tab.status();
+    assert.deepEqual(tab.reports(), []);
+  });
+
+  test('leave a remembered effect alone until the background script has said what it remembers', async (t) => {
+    const tab = openReportingTab(t, { remembered: { enabled: true, settings: SETTINGS } });
+    // The background script is slow to answer, and the page is quick.
+    tab.status();
+    assert.deepEqual(tab.reports(), []);
+    await flushPromises();
+    assert.equal(tab.record().enabled, true);
+
+    await tab.ready();
+    await tab.status({ playerDetected: false });
+    assert.deepEqual(tab.reports(), [WAITING]);
+    await tab.status({ processingActive: true });
+    assert.deepEqual(tab.reports(), [PLAYING]);
+    assert.equal(tab.record().settings.speed, SETTINGS.speed);
+  });
+
+  test('come for an effect turned on before the background script has answered', async (t) => {
+    const tab = openReportingTab(t, { backgroundAnswers: false });
+    await tab.ready();
+    await tab.change(true, SETTINGS, { processingActive: true });
+    assert.deepEqual(tab.reports(), [PLAYING]);
+  });
+
+  test('are made again with the next song when one did not arrive', async (t) => {
+    const tab = openReportingTab(t, { remembered: { enabled: true, settings: SETTINGS } });
+    await tab.ready();
+    await tab.status();
+    tab.reports();
+
+    tab.backgroundHears = false;
+    await tab.status({ processingActive: true });
+    assert.deepEqual(tab.reports(), [PLAYING]);
+    tab.backgroundHears = true;
+    await tab.status({ processingActive: true });
+    assert.deepEqual(tab.reports(), [PLAYING]);
+    assert.match(tab.background.calls.icons.at(-1).path[16], /icon16\.png$/);
+    await tab.status({ processingActive: true });
+    assert.deepEqual(tab.reports(), []);
+  });
+
+  test('come again once the background script has forgotten the tab', async (t) => {
+    const tab = openReportingTab(t, { remembered: { enabled: false, settings: SETTINGS } });
+    await tab.ready();
+    await tab.status();
+    assert.deepEqual(tab.reports(), []);
+
+    // Spotify's permission is taken away and given back without a reload.
+    await tab.background.api.permissions.remove({ origins: ['https://open.spotify.com/*'] });
+    await flushPromises();
+    assert.equal(tab.record(), undefined);
+    await tab.status();
+    assert.deepEqual(tab.reports(), [OFF]);
+    assert.equal(tab.record().enabled, false);
+    await tab.status();
+    assert.deepEqual(tab.reports(), []);
+  });
+
+  test('come again after a change that an engine from another version refused', async (t) => {
+    const tab = openReportingTab(t);
+    await tab.ready();
+    await tab.status({ version: '1.0.0' });
+    assert.deepEqual(tab.reports(), [OFF]);
+
+    const answer = await tab.change(true, SETTINGS, { version: '1.0.0' });
+    assert.equal(answer.blockReason, 'outdated');
+    assert.deepEqual(tab.reports(), [OFF]);
+    assert.equal(tab.record().enabled, false);
+  });
+
+  test('come at once from a page that is brought back as it was left', async (t) => {
+    const tab = openReportingTab(t, { remembered: { enabled: true, settings: SETTINGS } });
+    await tab.ready();
+    await tab.status({ processingActive: true });
+    tab.reports();
+
+    // A page that is only shown for the first time has nothing to add.
+    tab.showAgain(false);
+    assert.deepEqual(tab.reports(), []);
+
+    // Another site was in the tab meanwhile.
+    tab.background.session.data['tabState:7'] = {
+      origin: 'https://www.youtube.com',
+      enabled: false,
+      settings: SETTINGS
+    };
+    tab.showAgain(true);
+    assert.deepEqual(tab.reports(), [PLAYING]);
+    await flushPromises();
+    assert.equal(tab.record().origin, 'https://open.spotify.com');
+    assert.equal(tab.record().enabled, true);
+    assert.match(tab.background.calls.icons.at(-1).path[16], /icon16\.png$/);
+
+    // Chromium leaves the script running once the extension is turned off.
+    delete tab.api.runtime.id;
+    tab.showAgain(true);
+    assert.deepEqual(tab.reports(), []);
+  });
 });
 
 // The real engine and bridge in one page. Messages between them arrive a

@@ -807,6 +807,51 @@ describe('background service worker', () => {
     assert.equal(harness.calls.tabMessages.length, 0);
   });
 
+  // Going back to a page kept in the back/forward cache reports the effect
+  // and ends the page load at about the same time.
+  test("keeps a report's icon when a page load that began before it ends after it", async () => {
+    const harness = setup({
+      activeTab: { id: 7, url: 'https://open.spotify.com/' },
+      grantedOrigins: ['https://open.spotify.com/*'],
+      session: {
+        'tabState:7': { origin: 'https://www.youtube.com', enabled: false, settings: SLOWED }
+      }
+    });
+    // Like a browser, answer one question to the storage after another.
+    let asked = Promise.resolve();
+    for (const name of ['get', 'set']) {
+      const original = harness.session[name].bind(harness.session);
+      harness.session[name] = (...args) => {
+        asked = asked.then(flushPromises).then(() => original(...args));
+        return asked;
+      };
+    }
+
+    const loaded = harness.events.tabUpdated.emit(
+      7,
+      { status: 'complete' },
+      { id: 7, url: 'https://open.spotify.com/' }
+    );
+    await dispatchRuntimeMessage(
+      harness.events.runtimeMessage,
+      {
+        type: 'CONTENT_STATE_CHANGED',
+        enabled: true,
+        settings: SLOWED,
+        origin: 'https://open.spotify.com',
+        playerDetected: true,
+        processingActive: true
+      },
+      { id: 'example', tab: { id: 7, url: 'https://open.spotify.com/' } }
+    );
+    await loaded;
+    await asked;
+    await flushPromises();
+
+    assert.equal(harness.session.data['tabState:7'].enabled, true);
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+  });
+
   test('uses a validated reported origin when the browser omits the sender tab URL', async () => {
     const harness = setup();
     const settings = { ...DEFAULT_SETTINGS, pan: -50 };

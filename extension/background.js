@@ -373,13 +373,17 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const youtubeOrigin = getYouTubePermissionOrigin(contentUrl);
     if (youtubeOrigin) youtubeTabs.set(senderTabId, youtubeOrigin);
     const iconEnabled = Boolean(message.enabled && (message.processingActive ?? true));
-    setTabIcon(senderTabId, iconEnabled);
+    // The icon waits for the record. A page load that read the record from
+    // before this report sets the icon from that one (tabs.onUpdated), and
+    // the report's has to come after it.
     rememberTabState(
       senderTabId,
       contentUrl,
       message.enabled,
       normalizeSettings(message.settings)
-    );
+    )
+      .catch(() => {})
+      .then(() => setTabIcon(senderTabId, iconEnabled));
     return;
   }
 
