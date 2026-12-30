@@ -435,7 +435,12 @@ window.SRDemo = (function () {
     try {
       if (!loopUrl) loopUrl = URL.createObjectURL(wavBlob(await loadLoop()));
       if (!pipeline) buildPipeline();
-      await context.resume();
+      // If the sound output fails as the context starts, Chromium's resume()
+      // never settles: only an error event tells.
+      await new Promise((resolve, reject) => {
+        context.addEventListener('error', reject, { once: true });
+        context.resume().then(resolve, reject);
+      });
       resting = false;
       applyNow();
       await media.play();
@@ -443,6 +448,8 @@ window.SRDemo = (function () {
       if (media) {
         media.pause();
         restLater();
+        // Chromium tries a failed output again only after a suspend().
+        if (context.state === 'suspended') context.suspend();
       }
       error = reason && reason.name === 'NotAllowedError' ? 'blocked' : 'failed';
     } finally {

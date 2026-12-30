@@ -654,6 +654,36 @@ test(`the demo's audio rests a minute after the song stops, and plays on from th
   await rest();
 });
 
+// As in Chromium when the sound output fails: resume() never settles, only an
+// error event tells, and the output is tried again only after a suspend().
+test(`the demo's audio starts again after the sound output failed ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  await openHome(page, siteUrl);
+  await expectDemoPlays(page);
+  await page.locator('#play').click();
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+  await page.evaluate(async () => {
+    const [context] = window.__playback.contexts;
+    await context.suspend();
+    let broken = true;
+    context.resume = () => {
+      if (!broken) return AudioContext.prototype.resume.call(context);
+      setTimeout(() => context.dispatchEvent(new Event('error')));
+      return new Promise(() => {});
+    };
+    context.suspend = () => {
+      broken = false;
+      return AudioContext.prototype.suspend.call(context);
+    };
+  });
+
+  await page.locator('#play').click();
+  await expect(page.locator('#play-error')).toHaveText("The demo song couldn't play in this browser.");
+  await expect(page.locator('#play')).toBeEnabled();
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+  await expectDemoPlays(page);
+  await expect(page.locator('#play-error')).toHaveText('');
+});
+
 test("the popup's theme colors the page and the next page", async ({ page, siteUrl }) => {
   await page.setViewportSize(VIEWPORTS.desktop);
   await openHome(page, siteUrl, { icon: true });
