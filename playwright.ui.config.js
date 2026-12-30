@@ -38,10 +38,12 @@ if (omitFirefoxPlayback && process.env.TEST_WORKER_INDEX === undefined) {
 module.exports = defineConfig({
   testDir: './e2e/ui',
   testMatch: '*.spec.js',
-  fullyParallel: false,
-  // Two test files at a time, each in a browser of its own. The tests share
-  // nothing: a file's website and popup are served on a port of their own.
-  workers: 2,
+  // Any four tests at a time, each in a browser of its own. The tests share
+  // nothing, also within a file: each worker serves the website and the popup
+  // on ports of its own. GitHub's runners run two files at a time: four
+  // browsers fill their 4 cores and finish no sooner.
+  fullyParallel: !process.env.CI,
+  workers: process.env.CI ? 2 : 4,
   forbidOnly: Boolean(process.env.CI),
   // As in playwright.config.js: a test that passes only on its retry fails.
   retries: process.env.CI ? 1 : 0,
@@ -70,8 +72,15 @@ module.exports = defineConfig({
           chromiumSandbox: process.platform === 'darwin',
           // The website's demo plays, silently. No name outside this machine
           // resolves, so nothing can connect out even past the tests' own
-          // request blocking (e2e/ui/site.spec.js).
-          args: ['--mute-audio', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']
+          // request blocking (e2e/ui/site.spec.js). The camera and microphone
+          // are stand-ins: no test uses them, but Chromium otherwise asks
+          // macOS about the real ones, and it can't quit until macOS answers,
+          // which can take 20 seconds.
+          args: [
+            '--mute-audio',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+            '--use-fake-device-for-media-stream'
+          ]
         }
       }
     },

@@ -251,9 +251,11 @@ const STATES = [
   },
   {
     // The page's answer is held back. After five seconds the popup stops
-    // waiting for it, which is when its first paint ends here.
+    // waiting for it, which is when its first paint ends here. The five
+    // seconds pass on the page's own clock, not in real time.
     title: 'a page that doesn’t answer',
     mock: { settings: SLOWED, answers: 'held' },
+    givesUp: true,
     shows: (page) => expectPanel(page, '#reload-panel', {
       text: "This page isn't responding. Reloading it usually fixes this.",
       button: 'Reload page'
@@ -274,6 +276,7 @@ const STATES = [
     // offers no reload.
     title: 'a page still loading that doesn’t answer',
     mock: { theme: 'paper', settings: SLOWED, answers: 'held', loading: true },
+    givesUp: true,
     shows: async (page) => {
       await expectBanner(page, 'This page is still loading.');
       await expect(page.locator('#reload-panel')).toBeHidden();
@@ -381,9 +384,11 @@ test.afterAll(async () => {
 
 // Opens the popup page with the stub API. The window is wider and taller than
 // any popup, so the page lays out at its natural size.
-async function openPopup(browser, browserName, baseUrl, mock) {
+// With `clock`, the page's timers can be moved on by the test (page.clock).
+async function openPopup(browser, browserName, baseUrl, mock, { clock = false } = {}) {
   const context = await browser.newContext({ viewport: { width: 800, height: 1000 } });
   const page = await context.newPage();
+  if (clock) await page.clock.install();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.addInitScript(installPopupBrowserMock, {
@@ -396,10 +401,24 @@ async function openPopup(browser, browserName, baseUrl, mock) {
   return { context, page, errors };
 }
 
+// How long the popup waits for a page's answer (popup.js).
+const TAB_GIVE_UP_MS = 5000;
+
+// Lets the popup's wait for the page's answer pass, on a page opened with
+// `clock`: it is still waiting two seconds before the end of it, and has
+// given up at the end.
+async function waitOutTheAnswer(page) {
+  const booting = () => page.evaluate(() => document.body.classList.contains('booting'));
+  await page.clock.fastForward(TAB_GIVE_UP_MS - 2000);
+  expect(await booting(), 'the popup still waits for the answer').toBe(true);
+  await page.clock.fastForward(2000);
+}
+
 // Puts the popup in the state and checks that it shows it; a failure here is
 // the test's setup or the popup's behavior, not its layout.
 async function showState(page, state) {
   await test.step('shows the state', async () => {
+    if (state.givesUp) await waitOutTheAnswer(page);
     await page.waitForFunction(() => !document.body.classList.contains('booting'));
     if (state.open) await state.open(page);
     await state.shows(page);
@@ -420,7 +439,7 @@ async function layoutOf(page, controls, testInfo, { frame = true } = {}) {
 test.describe('popup layout', () => {
   for (const state of STATES) {
     test(`fits ${state.title}`, async ({ browser, browserName }, testInfo) => {
-      const { context, page, errors } = await openPopup(browser, browserName, server.baseUrl, state.mock);
+      const { context, page, errors } = await openPopup(browser, browserName, server.baseUrl, state.mock, { clock: state.givesUp });
       try {
         await showState(page, state);
         const { problems, size } = await layoutOf(page, state.controls, testInfo);
@@ -1055,7 +1074,7 @@ const stateNamed = (title) => {
 // Shows the state with the given files, and returns the kinds of problem found.
 // `shows` checks for the control's version of the state.
 async function problemsWith(browser, browserName, baseUrl, state, shows, testInfo) {
-  const { context, page } = await openPopup(browser, browserName, baseUrl, state.mock);
+  const { context, page } = await openPopup(browser, browserName, baseUrl, state.mock, { clock: state.givesUp });
   try {
     await showState(page, { ...state, shows: shows ?? state.shows });
     const { problems, size } = await layoutOf(page, state.controls, testInfo);

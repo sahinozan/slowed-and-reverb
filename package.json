@@ -22,7 +22,7 @@
     "site:serve": "node scripts/serve-site.js",
     "site:stamp": "node scripts/stamp-site-assets.js",
     "store:assets": "node scripts/render-store-assets.js",
-    "test": "node --test --test-concurrency=4",
+    "test": "node --test --test-concurrency=8",
     "test:audio:chromium": "npm run build:chromium && node --test --test-concurrency=1 e2e/audio-capture/chromium-regression.js",
     "test:audio:firefox": "npm run build:firefox && node --test --test-concurrency=1 e2e/audio-capture/firefox-regression.js",
     "test:audio-trial:chromium": "npm run build:chromium && node --test --test-concurrency=1 e2e/audio-capture/chromium-trial.js",
@@ -30,7 +30,7 @@
     "test:e2e": "npm run build:chromium && playwright test",
     "test:firefox": "npm run build:firefox && node --test e2e/firefox-shutdown.js",
     "test:ui": "playwright test --config=playwright.ui.config.js",
-    "test:watch": "node --test --test-concurrency=4 --watch",
+    "test:watch": "node --test --test-concurrency=8 --watch",
     "version:set": "node scripts/version-set.js"
   },
   "devDependencies": {
