@@ -480,6 +480,66 @@ test.describe('popup layout', () => {
     }
   });
 
+  // The popup works out its colors in Glow before it has read the stored
+  // theme. The fades are noted by name as they start, and last a minute here,
+  // so that one on a slider's thumb, which no event tells of, is still seen in
+  // the pictures.
+  async function openWithSlowFades(browser, browserName, mock) {
+    const context = await browser.newContext({ viewport: { width: 800, height: 1000 } });
+    const page = await context.newPage();
+    await page.route('**/popup.css', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: (await response.text()).replace(/\b0\.\d+s ease/g, '60s ease') });
+    });
+    await page.addInitScript(() => {
+      window.fades = [];
+      document.addEventListener('transitionrun', ({ target, propertyName }) => {
+        window.fades.push(`${target.id || target.className} ${propertyName}`);
+      }, true);
+    });
+    await page.addInitScript(installPopupBrowserMock, {
+      url: YOUTUBE, firefox: browserName === 'firefox', settings: SLOWED, ...mock
+    });
+    await page.goto(`${server.baseUrl}/popup.html`);
+    await expect(page.locator(`.theme-option[data-theme="${mock.theme}"]`)).toHaveClass(/active/);
+    return { context, page };
+  }
+
+  for (const theme of ['pink', 'midnight', 'paper', 'frost']) {
+    test(`opens in ${theme} without fading over from Glow`, async ({ browser, browserName }) => {
+      const { context, page } = await openWithSlowFades(browser, browserName, { theme });
+      try {
+        await page.waitForFunction(() => !document.body.classList.contains('booting'));
+        expect(await page.evaluate(() => window.fades)).toEqual([]);
+
+        const slider = page.locator('#reverb-slider');
+        const shown = await slider.screenshot();
+        await page.addStyleTag({ content: `
+          input[type="range"][id]::-webkit-slider-thumb { transition: none !important; }
+          input[type="range"][id]::-moz-range-thumb { transition: none !important; }
+        ` });
+        expect(shown.equals(await slider.screenshot()), "the slider's thumb has its final color").toBe(true);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  // Only the stored theme comes at once. The themes can be used while the
+  // popup still waits for the tab, and one picked then fades as always.
+  test('fades to a theme that is picked before the tab has answered', async ({ browser, browserName }) => {
+    const { context, page } = await openWithSlowFades(browser, browserName, { theme: 'paper', answers: 'held' });
+    try {
+      expect(await page.evaluate(() => document.body.classList.contains('booting')), 'the popup still waits for the tab').toBe(true);
+      await page.locator('#theme-picker-btn').click();
+      await page.evaluate(() => { window.fades = []; });
+      await page.locator('.theme-option[data-theme="frost"]').click();
+      await expect.poll(() => page.evaluate(() => window.fades)).toContain('reset-btn background-color');
+    } finally {
+      await context.close();
+    }
+  });
+
   // The page must run its engine's branch of popup.css, or Gecko renders the
   // same CSS as Chromium and this suite tests one engine twice.
   test("uses its own engine's part of popup.css", async ({ browser, browserName }) => {

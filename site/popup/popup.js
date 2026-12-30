@@ -215,7 +215,13 @@ function buildThemePicker() {
 
   api.storage.local.get({ [THEME_KEY]: DEFAULT_THEME }).then((stored) => {
     const themeId = stored[THEME_KEY];
+    // The popup has worked out its colors in Glow by now, so its controls
+    // would fade over to the stored theme each time it opens. Reading the
+    // width makes the browser take the new colors while nothing may fade.
+    document.body.classList.add('theme-opening');
     applyTheme(THEMES.some((theme) => theme.id === themeId) ? themeId : DEFAULT_THEME);
+    void document.body.offsetWidth;
+    document.body.classList.remove('theme-opening');
   });
 }
 

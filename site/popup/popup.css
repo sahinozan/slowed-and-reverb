@@ -558,6 +558,22 @@ input[type="range"]:disabled {
   transition: none;
 }
 
+/* On only while popup.js puts on the stored theme as the popup opens, so that
+   the theme is there at once. It has to win over every fade in this file,
+   whatever its selector. `*` doesn't reach a slider's thumb, and a browser
+   drops a whole rule that names the other's. */
+.theme-opening * {
+  transition: none !important;
+}
+
+.theme-opening input[type="range"]::-webkit-slider-thumb {
+  transition: none !important;
+}
+
+.theme-opening input[type="range"]::-moz-range-thumb {
+  transition: none !important;
+}
+
 .presets-tabs-section {
   margin-bottom: 14px;
 }
