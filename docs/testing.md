@@ -91,8 +91,10 @@ fader drive it both ways, that the popup's theme colors the page and the next
 one, that the embedded popup is sized to fit and keeps the room the page
 reserved for it, that no page is wider than the window, and that no page
 requests anything from another site, WebSockets included, or reports an error.
-The browsers are muted, so this checks that the song's clock moves, not how it
-sounds.
+It also checks that the home page asks for no frames while nothing plays, and
+that the demo's audio context is suspended a minute after a pause and plays on
+from there. The browsers are muted, so this checks that the song's clock moves,
+not how it sounds.
 
 Each playing test attaches `demo-playback.json`: each step the demo took to
 play (fetching and decoding the song, resuming the audio context, starting the
@@ -145,10 +147,9 @@ only with one. On Linux that is a PulseAudio or PipeWire sink; CI's Ubuntu
 jobs start a PulseAudio null sink.
 
 GitHub's Windows runners have no sound device, so CI's Windows job sets
-`SLOWED_REVERB_UI_FIREFOX_PLAYBACK=omit` and the two tests tagged `@playback`
-(the demo playing, and its control for the popup's choices not reaching the
-demo) run there in Chromium only; every other website test runs in both
-engines on both systems.
+`SLOWED_REVERB_UI_FIREFOX_PLAYBACK=omit` and the tests tagged `@playback`
+(those that play the demo) run there in Chromium only; every other website
+test runs in both engines on both systems.
 
 ## What stays manual
 

@@ -104,7 +104,10 @@ describe('Playwright configurations', () => {
   // they are left out, by name.
   const PLAYBACK_TESTS = [
     "site.spec.js › notices when the popup's choices stop reaching the demo @playback",
-    'site.spec.js › the demo plays and pauses, and follows the popup both ways @playback'
+    'site.spec.js › the demo plays and pauses, and follows the popup both ways @playback',
+    "site.spec.js › the demo's audio rests a minute after the song stops, and plays on from there @playback",
+    'site.spec.js › the page asks for frames only while the song plays, and the reels go on from where they stopped @playback',
+    'site.spec.js › the reels stand still for a visitor who prefers reduced motion @playback'
   ];
   const named = (tests, project) => tests
     .filter((run) => run.project === project)

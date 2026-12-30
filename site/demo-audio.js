@@ -307,12 +307,40 @@ window.SRDemo = (function () {
     return merger;
   }
 
+  // A paused song's graph costs as much as a playing one, for as long as the
+  // page is open. So the context is suspended once nothing has played for a
+  // minute, and play() resumes it before it starts the song. The longest tail,
+  // the echo's, takes 30 seconds to reach zero, and after 30 seconds of silence
+  // Chromium closes the sound device by itself. So nothing is cut off, and a
+  // short pause is as it was.
+  const REST_MS = 60000;
+  let restTimer = null;
+  let resting = false;
+
+  function restLater() {
+    window.clearTimeout(restTimer);
+    restTimer = window.setTimeout(() => {
+      if (!media.paused || loading) return;
+      resting = true;
+      context.suspend();
+    }, REST_MS);
+  }
+
   function buildPipeline() {
     context = new AudioContext();
     media = new Audio(loopUrl);
     media.loop = true;
     media.addEventListener('play', emit);
     media.addEventListener('pause', emit);
+    media.addEventListener('pause', restLater);
+    // The browser can start the song by itself, for a media key for example.
+    // Firefox's wouldn't wait for the context, and its first moment would be
+    // lost, so that start goes through play() too.
+    media.addEventListener('play', () => {
+      if (!resting) return;
+      media.pause();
+      play();
+    });
 
     const source = context.createMediaElementSource(media);
     const stereoInput = context.createGain();
@@ -407,10 +435,14 @@ window.SRDemo = (function () {
       if (!loopUrl) loopUrl = URL.createObjectURL(wavBlob(await loadLoop()));
       if (!pipeline) buildPipeline();
       await context.resume();
+      resting = false;
       applyNow();
       await media.play();
     } catch (reason) {
-      if (media) media.pause();
+      if (media) {
+        media.pause();
+        restLater();
+      }
       error = reason && reason.name === 'NotAllowedError' ? 'blocked' : 'failed';
     } finally {
       loading = false;

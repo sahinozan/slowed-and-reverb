@@ -26,6 +26,7 @@
   let rate = 0.8;
   let angle = 0;
   let last = null;
+  let turning = false;
 
   function show(settings, enabled) {
     rate = enabled ? settings.speed : 1;
@@ -35,13 +36,23 @@
     label.textContent = `speed ${rate.toFixed(2)}×`;
   }
 
+  // Asks for the next frame only while the song plays, so an open page at
+  // rest does no work.
   function frameTick(now) {
-    const playing = SRDemo.state.playing;
-    if (last !== null && playing) {
+    turning = SRDemo.state.playing;
+    if (!turning) return;
+    if (last !== null) {
       angle = (angle + ((now - last) / 1000) * DEGREES_PER_SECOND * rate) % 360;
       for (const [reel, cx] of reels) reel.setAttribute('transform', `rotate(${angle.toFixed(2)} ${cx} 214)`);
     }
     last = now;
+    requestAnimationFrame(frameTick);
+  }
+
+  function turnReels() {
+    if (turning || reduceMotion) return;
+    turning = true;
+    last = null;
     requestAnimationFrame(frameTick);
   }
 
@@ -66,9 +77,9 @@
     play.setAttribute('aria-label', state.playing ? 'Pause the demo song' : 'Play the demo song');
     playError.textContent = PLAY_ERRORS[state.error] || '';
     playError.hidden = !state.error;
+    if (state.playing) turnReels();
   });
   play.addEventListener('click', () => SRDemo.toggle());
 
   show({ speed: 0.8 }, true);
-  if (!reduceMotion) requestAnimationFrame(frameTick);
 }());

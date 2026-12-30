@@ -495,6 +495,152 @@ test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, a
   await expect(page.locator('#play-error')).toBeHidden();
 });
 
+// The page's frames, handed out by the test: `__frames` holds what the page
+// has asked for, and `__frame(now)` draws one. The popup keeps its own.
+function holdFrames() {
+  if (window !== window.top) return;
+  window.__frames = [];
+  window.requestAnimationFrame = (callback) => window.__frames.push(callback);
+  window.__frame = (now) => window.__frames.splice(0).forEach((callback) => callback(now));
+}
+
+test(`the page asks for frames only while the song plays, and the reels go on from where they stopped ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.addInitScript(holdFrames);
+  await openHome(page, siteUrl);
+  const asked = () => page.evaluate(() => window.__frames.length);
+  const frame = async (now) => {
+    await page.evaluate((time) => window.__frame(time), now);
+    const reels = await page.locator('#reel-left, #reel-right').evaluateAll((all) => all.map((reel) => reel.getAttribute('transform')));
+    const [left, right] = reels.map((value) => value && Number(/^rotate\(([\d.]+) /.exec(value)[1]));
+    expect(right).toBe(left);
+    return left;
+  };
+  const press = async (playing) => {
+    await page.locator('#play').click();
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', String(playing));
+  };
+  expect(await asked(), 'a page just opened').toBe(0);
+
+  await press(true);
+  expect(await asked()).toBe(1);
+  expect(await frame(1_000)).toBeNull();
+  // 110 degrees a second at the song's speed, 0.8.
+  expect(await frame(1_100)).toBe(8.8);
+  expect(await asked()).toBe(1);
+  await press(false);
+  expect(await frame(1_200), 'the reels stop with the song').toBe(8.8);
+  expect(await asked(), 'a paused song').toBe(0);
+
+  // A minute later, at another speed: the reels neither jump nor lag.
+  await page.locator('#speed').fill('1.2');
+  await expect(page.locator('#speed-out')).toHaveText('1.20×');
+  expect(await asked()).toBe(0);
+  await press(true);
+  expect(await frame(61_200)).toBe(8.8);
+  expect(await frame(61_300)).toBe(22);
+
+  // Paused and played again before the next frame: still one frame at a time.
+  await press(false);
+  await press(true);
+  expect(await asked()).toBe(1);
+  expect(await frame(61_400)).toBe(35.2);
+});
+
+test(`the reels stand still for a visitor who prefers reduced motion ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  // Playwright can't set this in Firefox (page.emulateMedia), so the page is told.
+  await page.addInitScript(() => {
+    const matchMedia = window.matchMedia.bind(window);
+    window.matchMedia = (query) => (query === '(prefers-reduced-motion: reduce)' ? { matches: true } : matchMedia(query));
+  });
+  await page.addInitScript(holdFrames);
+  await openHome(page, siteUrl);
+  await expectDemoPlays(page);
+  expect(await page.evaluate(() => window.__frames.length)).toBe(0);
+});
+
+// The page's clock is moved on; the song's and the audio context's aren't.
+test(`the demo's audio rests a minute after the song stops, and plays on from there ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.clock.install();
+  await openHome(page, siteUrl);
+  const state = () => page.evaluate(() => window.__playback.contexts[0].state);
+  const pause = async () => {
+    await page.locator('#play').click();
+    await expect.poll(async () => (await media(page)).paused).toBe(true);
+  };
+  const rest = async () => {
+    await page.clock.fastForward('01:00');
+    await expect.poll(state).toBe('suspended');
+  };
+  const playsOn = async () => {
+    const { time } = await media(page);
+    await expect.poll(async () => (await media(page)).time).toBeGreaterThan(time + 0.1);
+    expect(await state()).toBe('running');
+  };
+  // The song starts only once the context runs, so its first moment is heard.
+  const expectStartAfterResume = ([resumed, started]) => {
+    expect(resumed).toMatchObject({ step: 'resume the audio context', detail: 'was suspended', outcome: 'resolved' });
+    expect(started.step).toBe('start the <audio> element');
+    expect(started.started).toBeGreaterThanOrEqual(resumed.ended);
+  };
+  const pressPlay = async () => {
+    await page.locator('#play').click();
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
+    await playsOn();
+  };
+
+  await expectDemoPlays(page);
+  await page.clock.fastForward('02:00');
+  await playsOn();
+
+  // The echo can take 30 seconds to die away, and each pause has its own minute.
+  await pause();
+  await page.clock.fastForward('00:45');
+  await pressPlay();
+  await pause();
+  await page.clock.fastForward('00:45');
+  expect(await state(), 'the echo still sounds').toBe('running');
+  await rest();
+
+  // What was chosen in the meantime is there from the start.
+  await popupFrame(page).locator('[data-preset="nightcore"]').click();
+  await expect(page.locator('#speed-out')).toHaveText('1.20×');
+  expect(await state()).toBe('suspended');
+  const before = (await playbackReport(page)).steps.length;
+  await pressPlay();
+  expect((await media(page)).rate).toBe(1.2);
+  expectStartAfterResume((await playbackReport(page)).steps.slice(before));
+
+  // Pressed in the very moment the context is suspended.
+  await pause();
+  await page.evaluate(() => {
+    window.__playback.contexts[0].suspend();
+    document.getElementById('play').click();
+  });
+  await playsOn();
+
+  // Started by the browser itself, as a media key does.
+  await pause();
+  await rest();
+  const steps = (await playbackReport(page)).steps.length;
+  await page.evaluate(() => { window.__playback.played[0].play().catch(() => {}); });
+  await expect.poll(async () => (await media(page)).paused).toBe(false);
+  await playsOn();
+  expectStartAfterResume((await playbackReport(page)).steps.slice(steps + 1));
+
+  // A start the browser refuses leaves nothing playing either.
+  await pause();
+  await rest();
+  await page.evaluate(() => {
+    window.HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException('Refused by the test', 'NotAllowedError'));
+  });
+  await page.locator('#play').click();
+  await expect(page.locator('#play-error')).toHaveText('Your browser blocked the sound. Press play again.');
+  expect(await state()).toBe('running');
+  await rest();
+});
+
 test("the popup's theme colors the page and the next page", async ({ page, siteUrl }) => {
   await page.setViewportSize(VIEWPORTS.desktop);
   await openHome(page, siteUrl, { icon: true });
