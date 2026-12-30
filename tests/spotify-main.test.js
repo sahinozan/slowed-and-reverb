@@ -219,15 +219,22 @@ describe('Spotify main-world audio engine', () => {
         const targets = node.connections.map(({ target }) => target);
         assert.ok(targets.length === expected.length && targets.every((target, index) => target === expected[index]), what);
       };
-      const [limiter] = context.compressors;
-      const [cut, boost] = context.iirFilters;
+      // The Bass boost's easing is connected first: its detector, and in
+      // Firefox the cut ahead of it.
+      const [detector, limiter] = context.compressors;
+      const [easeCut, cut, boost] = filters ? context.iirFilters : [null, ...context.iirFilters];
       const processed = outputGains(context)[1];
-      assert.equal(context.compressors.length, 1);
-      assert.equal(context.iirFilters.length, filters);
-      assert.deepEqual(
-        ['threshold', 'knee', 'ratio', 'attack', 'release'].map((key) => limiter[key].value),
-        [-3, 3, 20, 0.003, 0.25]
-      );
+      assert.equal(context.compressors.length, 2);
+      assert.equal(context.iirFilters.length, filters ? filters + 1 : 0);
+      const settingsOf = (node) => ['threshold', 'knee', 'ratio', 'attack', 'release'].map((key) => node[key].value);
+      assert.deepEqual(settingsOf(detector), [0, 0, 20, 0.01, 1]);
+      assert.deepEqual(settingsOf(limiter), [-3, 3, 20, 0.003, 0.25]);
+      if (filters) leadsTo(easeCut, [detector], "the easing's cut leads to its detector");
+      // The Bass band comes last, and the easing takes the sound from each side of it.
+      const [low, , high] = context.filters;
+      assert.ok(high.connections.some(({ target }) => target === low), 'the Treble band leads to the Bass band');
+      assert.equal(high.connections.length, 3, 'and to the two ends of the easing');
+      assert.equal(low.connections.length, 2, 'the Bass band leads to the easing alone');
       leadsTo(context.panners[0], [filters ? cut : limiter], 'the panner leads to the limiter stage');
       if (filters) {
         leadsTo(cut, [limiter], 'the cut leads to the limiter');
@@ -246,6 +253,61 @@ describe('Spotify main-world audio engine', () => {
 
       harness.dom.window.close();
     }
+  });
+
+  // Spotify's web player doesn't turn songs down itself, and the listener's
+  // own volume slider is never counted as room for a boost: the turn-down
+  // stays, so the slider still does what it says (see the limiter stage).
+  test("keeps the turn-down whatever the player's volume, and sends a Bass cut past the easing", async () => {
+    const harness = setup();
+    const settings = { ...SETTINGS, reverb: 0, echo: 0, saturation: 0, pan: 0, eqLow: 8, eqMid: 0, eqHigh: 0 };
+    const threshold = 10 ** (-2.5 / 20);
+    const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-12, `${what}: ${actual}, expected ${expected}`);
+
+    harness.apply(true, settings);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const mixed = context.gains.find((node) => node.connections[0]?.target.type === 'splitter');
+    const listen = context.filters[0].connections[1].target;
+    const added = context.filters[0].connections[0].target;
+    const [eased, plain] = added.connections[0].target.connections.map(({ target }) => target);
+    assert.ok(mixed !== listen);
+
+    near(mixed.gain.value, 10 ** (-6 / 20), 'Bass at +8 dB turns the sound down by 6 dB');
+    near(listen.gain.value, 10 ** (-6 / 20) / threshold, 'and the easing listens to the sound turned down');
+    assert.deepEqual([eased.gain.value, plain.gain.value], [1, 0], 'a boost goes through the easing');
+    // The easing holds the sound back 20 ms, so the turn-down changes that
+    // much later than what the easing listens with.
+    const later = mixed.gain.ramps.at(-1).endTime - listen.gain.ramps.at(-1).endTime;
+    assert.ok(Math.abs(later - 0.02) < 1e-9, `the turn-down changed ${later} s after the easing's listening`);
+
+    const changes = mixed.gain.ramps.length;
+    for (const volume of [0.5, 0.1, 1]) {
+      harness.media.volume = volume;
+      harness.media.dispatchEvent(new harness.window.Event('volumechange'));
+      await settle();
+      near(mixed.gain.value, 10 ** (-6 / 20), `with the player at ${volume}`);
+    }
+    assert.equal(mixed.gain.ramps.length, changes, "the player's volume changes nothing");
+    // Nor is it counted when the settings are next applied.
+    harness.media.volume = 0.5;
+    harness.apply(true, { ...settings, reverb: 10 });
+    await settle();
+    near(mixed.gain.value, 10 ** (-6 / 20), 'with the player at 0.5 and the settings applied again');
+    harness.media.volume = 1;
+    harness.apply(true, settings);
+    await settle();
+
+    harness.apply(true, { ...settings, eqLow: -6 });
+    await settle();
+    assert.deepEqual([listen.gain.value, eased.gain.value, plain.gain.value], [0, 0, 1], 'a cut goes past it');
+
+    // Pan puts one side of the sound onto the other, so the easing listens
+    // to twice as much with the sound panned all the way.
+    harness.apply(true, { ...settings, pan: 100 });
+    await settle();
+    near(listen.gain.value, (2 * 10 ** (-6 / 20)) / threshold, 'panned all the way');
   });
 
   test('keeps the graph attached and returns it to bypass when disabled', async () => {
