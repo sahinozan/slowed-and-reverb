@@ -360,6 +360,82 @@ test("answers Spotify's turn-on with the effect running on a playing song", asyn
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
 });
 
+// The engines let their audio context sleep once nothing has played for a
+// minute. A player whose sound goes into a sleeping context stands still in
+// Chromium, so a song that didn't wake it would stay silent. The unit tests
+// say when it sleeps and wakes, with a context of their own; here Chromium's
+// goes through it. The page's clock is moved on a minute, the player's isn't.
+for (const [site, main, isolated] of [
+  ['YouTube', 'youtube-main.js', ['settings.js', 'content.js']],
+  ['Spotify', 'spotify-main.js', ['spotify-bridge.js']]
+]) {
+  test(`${site}: a song plays on after the audio context has slept`, async ({ extension }) => {
+    const url = `${extension.fixtureUrl}?sleep-${site}`;
+    const page = await extension.context.newPage();
+    await page.clock.install();
+    await page.addInitScript(() => {
+      window.contexts = [];
+      window.AudioContext = class extends window.AudioContext {
+        constructor(...args) {
+          super(...args);
+          window.contexts.push(this);
+        }
+      };
+    });
+    await page.goto(url);
+    await expect(page.locator('#player')).toHaveJSProperty('readyState', 4);
+    const tab = await fixtureTab(extension.serviceWorker, url);
+    await extension.serviceWorker.evaluate(async ({ tabId, main, isolated }) => {
+      const target = { tabId };
+      await chrome.scripting.executeScript({ target, files: [main], world: 'MAIN' });
+      await chrome.scripting.executeScript({ target, files: isolated });
+    }, { tabId: tab.id, main, isolated });
+    const settings = {
+      speed: 0.8, reverb: 40, echo: 0, pan: 0, width: 100,
+      keepPitch: false, saturation: 0, eqLow: 0, eqMid: 0, eqHigh: 0
+    };
+    const update = (enabled) =>
+      extension.serviceWorker.evaluate(
+        ({ tabId, enabled, settings }) =>
+          chrome.tabs.sendMessage(tabId, { type: 'UPDATE_AUDIO', enabled, settings }),
+        { tabId: tab.id, enabled, settings }
+      );
+    const states = () => page.evaluate(() => window.contexts.map(({ state }) => state));
+    const time = () => page.evaluate(() => document.getElementById('player').currentTime);
+    const pause = () => page.evaluate(() => document.getElementById('player').pause());
+    const playsOn = async () => {
+      const from = await time();
+      await expect.poll(time).not.toBe(from);
+      expect(await states()).toEqual(['running']);
+    };
+
+    await playLooped(page);
+    await update(true);
+    await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+    await playsOn();
+    await page.clock.fastForward('02:00');
+    await playsOn();
+
+    await pause();
+    await page.clock.fastForward('01:00');
+    await expect.poll(states).toEqual(['suspended']);
+    await playLooped(page);
+    await playsOn();
+
+    // Turned off asleep: the context wakes for the change, then sleeps again.
+    await pause();
+    await page.clock.fastForward('01:00');
+    await expect.poll(states).toEqual(['suspended']);
+    await update(false);
+    await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 1);
+    await expect.poll(states).toEqual(['running']);
+    await page.clock.fastForward('01:00');
+    await expect.poll(states).toEqual(['suspended']);
+    await playLooped(page);
+    await playsOn();
+  });
+}
+
 async function playLooped(page) {
   await page.evaluate(async () => {
     const player = document.getElementById('player');

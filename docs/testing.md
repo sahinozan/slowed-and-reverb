@@ -30,7 +30,9 @@ the background script and checks that the popup shows what the shortcut did;
 no key pressed in a test reaches the browser's shortcuts, so pressing a real
 one with the popup open is checked by hand. It opens the popup on a page that
 is still loading and checks that the popup says so after five seconds, with
-no reload offered, and shows the tab once the page has loaded. The popup there is a page in a
+no reload offered, and shows the tab once the page has loaded. It pauses a
+song until the audio context sleeps, with the page's clock moved on, and
+checks that the song plays on afterward. The popup there is a page in a
 tab, not the browser's popup window, so closing the real one is still checked
 by hand.
 

@@ -41,6 +41,8 @@
   const mediaElements = new Set();
   const startedMedia = new WeakSet();
   const pipelines = new WeakMap();
+  // The pipeline of each audio context, one to a player.
+  const contextPipelines = new WeakMap();
   let settings = { ...NEUTRAL_SETTINGS };
   let enabled = false;
   let processingUnavailable = false;
@@ -109,6 +111,14 @@
   // Firefox also goes silent for about 165 ms, then clicks, when a player is
   // first routed into the graph.
   const CAPTURE_SILENCE_SECONDS = FIREFOX ? 0.25 : 0;
+  // How long nothing may have played before the engine lets the context sleep
+  // (sleepWhenIdle), and how long the effect may have been off before its
+  // nodes leave the graph (setEffectUsed). A paused song costs as much as one
+  // that plays. The longest echo takes about 30 seconds to die away, and after
+  // 30 seconds of silence Chromium closes the sound device by itself. So by a
+  // minute nothing is cut off, and waking opens the device no more often than
+  // before.
+  const IDLE_MS = 60000;
 
   // The path each setting is scheduled to take, as the points it reaches:
   // in a straight line from the point before (ramp), or by jumping. Firefox
@@ -144,6 +154,13 @@
     const kept = path.filter((point) => point.time < start);
     const played = kept.findLastIndex((point) => point.time <= context.currentTime);
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
+    // A sleeping context's clock stands still: a fade or a silent gap would
+    // wait there and be heard in the next song. So a value that moves wakes
+    // the context, and one that is awake stays so until long after.
+    if (points.every((point) => point.value === value)) return;
+    const pipeline = contextPipelines.get(context);
+    if (pipeline.asleep) wake(pipeline);
+    else sleepWhenIdle(pipeline);
   }
 
   function smoothTo(context, param, value) {
@@ -369,10 +386,32 @@
     return merger;
   }
 
+  // The effect's nodes cost as much when they can't be heard. So once the
+  // effect has been off for a while the song no longer goes into them, and
+  // after that long again, with their echo and reverb long over, they leave
+  // the graph. Turned on again before that, the reverb has the song's last
+  // seconds in it, as if it had been on.
+  function setEffectUsed(pipeline, used) {
+    if (pipeline.effectUsed === used) return;
+    pipeline.effectUsed = used;
+    window.clearTimeout(pipeline.effectTimer);
+    if (used) {
+      // Connecting two nodes that are still connected changes nothing.
+      pipeline.source.connect(pipeline.stereoInput);
+      pipeline.processed.connect(pipeline.context.destination);
+      return;
+    }
+    pipeline.effectTimer = window.setTimeout(() => {
+      pipeline.source.disconnect(pipeline.stereoInput);
+      pipeline.effectTimer = window.setTimeout(() => pipeline.processed.disconnect(), IDLE_MS);
+    }, IDLE_MS);
+  }
+
   // Crossfades between the unchanged path and the effect. While the output
   // has to stay silent (a player change on its way, or a player just routed
   // in), both fade out, and the crossfade happens when the silence ends.
   function setPipelineEnabled(pipeline, active) {
+    setEffectUsed(pipeline, active);
     const { context } = pipeline;
     const now = context.currentTime;
     const silentUntil = pipeline.pendingPlayback ? Infinity : pipeline.quietUntil;
@@ -580,7 +619,10 @@
         .connect(context.destination);
 
       const pipeline = {
+        media,
         context,
+        source,
+        stereoInput,
         eqLow,
         eqMid,
         eqHigh,
@@ -596,9 +638,18 @@
         // Silent until then: the player's click from a change, or Firefox's
         // gap when a player is first routed in, has passed by this time.
         quietUntil: context.currentTime + CAPTURE_SILENCE_SECONDS,
-        pendingPlayback: null
+        pendingPlayback: null,
+        effectUsed: true,
+        effectTimer: null,
+        // Whether this engine, and not the browser, has suspended the context.
+        asleep: false,
+        sleepTimer: null
       };
       pipelines.set(media, pipeline);
+      contextPipelines.set(context, pipeline);
+      for (const type of ['pause', 'ended', 'emptied']) {
+        media.addEventListener(type, () => sleepWhenIdle(pipeline));
+      }
       return pipeline;
     } catch (error) {
       processingUnavailable = true;
@@ -608,8 +659,37 @@
     }
   }
 
+  // Whether the player is playing, by its own account. One that is buffering,
+  // seeking or cut off from the network counts: it goes on by itself, and in
+  // Chromium only while the context runs.
+  function plays({ media }) {
+    return !media.paused && !media.ended;
+  }
+
+  function wake(pipeline) {
+    if (!pipeline.asleep && pipeline.context.state !== 'suspended') return;
+    pipeline.asleep = false;
+    pipeline.context.resume().catch(() => {});
+    sleepWhenIdle(pipeline);
+  }
+
+  // For whatever may mean that a song starts. The engine's own sleep ends
+  // only if one does; a context the browser holds back is always asked for.
   function resumePipeline(pipeline) {
-    if (pipeline?.context.state === 'suspended') pipeline.context.resume().catch(() => {});
+    if (pipeline && (!pipeline.asleep || plays(pipeline))) wake(pipeline);
+  }
+
+  // Starts the wait before the context sleeps, from the beginning.
+  // Not in Firefox: its players don't wait for the context, so the start of
+  // the next song would be lost while the sound device opens.
+  function sleepWhenIdle(pipeline) {
+    if (FIREFOX) return;
+    window.clearTimeout(pipeline.sleepTimer);
+    pipeline.sleepTimer = window.setTimeout(() => {
+      if (plays(pipeline) || pipeline.context.state !== 'running') return;
+      pipeline.asleep = true;
+      pipeline.context.suspend().catch(() => {});
+    }, IDLE_MS);
   }
 
   function applySettings(media) {
@@ -750,6 +830,12 @@
   function watchBridge() {
     if (bridgeCheckTimer !== null) return;
     bridgeCheckTimer = window.setInterval(() => {
+      // Something else in the page can keep a player's events from this
+      // engine, and a song must not stay silent for it.
+      for (const media of mediaElements) {
+        const pipeline = pipelines.get(media);
+        if (pipeline?.asleep) resumePipeline(pipeline);
+      }
       if (bridgeAnswers()) return;
 
       window.clearInterval(bridgeCheckTimer);

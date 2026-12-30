@@ -113,15 +113,18 @@ class FakeAudioNode {
     this.release = new FakeAudioParam(context);
   }
 
+  // As in browsers, connecting the same two nodes again changes nothing, and
+  // taking apart two that aren't connected is an error.
   connect(target, ...ports) {
-    this.connections.push({ target, ports });
+    const same = (connection) => connection.target === target && connection.ports.join() === ports.join();
+    if (!this.connections.some(same)) this.connections.push({ target, ports });
     return target;
   }
 
   disconnect(target) {
-    this.connections = target
-      ? this.connections.filter((connection) => connection.target !== target)
-      : [];
+    const others = target ? this.connections.filter((connection) => connection.target !== target) : [];
+    if (target && others.length === this.connections.length) throw new Error('the nodes are not connected');
+    this.connections = others;
   }
 }
 
@@ -129,15 +132,22 @@ class FakeAudioContext {
   static instances = [];
   static mediaSourceError = null;
 
-  // Lets time pass on every audio clock, so scheduled changes complete.
+  // Lets time pass on every audio clock, so scheduled changes complete. The
+  // clock of a suspended context stands still.
   static advance(seconds) {
-    for (const context of FakeAudioContext.instances) context.currentTime += seconds;
+    for (const context of FakeAudioContext.instances) {
+      if (context.state === 'running') context.currentTime += seconds;
+    }
   }
 
   constructor() {
     this.sampleRate = 20;
     this.currentTime = 0;
     this.state = 'running';
+    // Every resume() and suspend(), in order.
+    this.asked = [];
+    // What a browser that won't let the context run answers to resume().
+    this.held = null;
     this.destination = new FakeAudioNode('destination', this);
     this.filters = [];
     this.gains = [];
@@ -150,8 +160,18 @@ class FakeAudioContext {
     FakeAudioContext.instances.push(this);
   }
 
+  // Browsers report a new state a moment after they are asked for it.
   async resume() {
+    this.asked.push('resume');
+    await null;
+    if (this.held) return this.held;
     this.state = 'running';
+  }
+
+  async suspend() {
+    this.asked.push('suspend');
+    await null;
+    this.state = 'suspended';
   }
 
   createBuffer(channels, length, sampleRate) {
@@ -274,10 +294,13 @@ async function createContentHarness(options = {}) {
   let lastTimer = 0;
   let timeSkipped = 0;
   const pageTime = () => performance.now() + timeSkipped;
+  // How far apart a repeating timer runs at least (letTimePassHidden).
+  let leastRepeat = 0;
   function addTimer(callback, delay, args, repeats) {
     const id = ++lastTimer;
     const start = () => {
-      timers.set(id, { due: pageTime() + delay, run, handle: startTimer(run, delay) });
+      const wait = repeats ? Math.max(delay, leastRepeat) : delay;
+      timers.set(id, { due: pageTime() + wait, run, repeat: repeats && start, handle: startTimer(run, wait) });
     };
     const run = () => {
       stopTimer(timers.get(id).handle);
@@ -368,7 +391,7 @@ async function createContentHarness(options = {}) {
   async function letTimePass(ms, until = () => false) {
     const end = pageTime() + ms;
     for (;;) {
-      do await new Promise((resolve) => setTimeout(resolve, 0));
+      do await new Promise((resolve) => setImmediate(resolve));
       while (messagesOnTheWay > 0);
       if (until()) return;
       const [next] = [...timers.values()].filter(({ due }) => due <= end).sort((a, b) => a.due - b.due);
@@ -377,6 +400,20 @@ async function createContentHarness(options = {}) {
       next.run();
     }
     timeSkipped += Math.max(0, end - pageTime());
+  }
+
+  // The same for minutes at a time, as in a tab that has been hidden for
+  // long: repeating timers run once a minute there. The engine's check on
+  // the extension would otherwise run 240 times.
+  async function letTimePassHidden(ms) {
+    leastRepeat = 60_000;
+    await letTimePass(ms);
+    leastRepeat = 0;
+    for (const [id, { repeat }] of [...timers]) {
+      if (!repeat) continue;
+      removeTimer(id);
+      repeat();
+    }
   }
 
   // Turns the extension off as Chromium does: content.js stays in the page
@@ -427,6 +464,8 @@ async function createContentHarness(options = {}) {
     },
     dispatch,
     dom,
+    letTimePass,
+    letTimePassHidden,
     // Turns the extension off and on again without reloading the page, or
     // installs another copy of it (with the same options as the harness):
     // the old content script stays without the extension, as in Chromium,

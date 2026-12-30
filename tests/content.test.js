@@ -1035,6 +1035,440 @@ describe('content script audio processing', () => {
     assert.equal(harness.context.buffers.length, 1);
   });
 
+  // The engine puts its audio context to sleep once no captured player has
+  // played for a minute, and wakes it for the next song. A song that stays
+  // silent is far worse than a context that runs for nothing, so these say
+  // when it has to be awake as much as when it may sleep.
+  const MINUTE = 60_000;
+  const ON = { type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true };
+  const OFF = { type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: false };
+  // What a player says of itself, which is what the engine goes by.
+  function setPlayer(media, state) {
+    for (const [name, value] of Object.entries(state)) {
+      Object.defineProperty(media, name, { configurable: true, value });
+    }
+  }
+  function tell(harness, type, media = harness.media) {
+    media.dispatchEvent(new harness.window.Event(type));
+  }
+  async function play(harness, media) {
+    setPlayer(media ?? harness.media, { paused: false, ended: false });
+    tell(harness, 'play', media);
+    await flushPromises();
+    tell(harness, 'playing', media);
+  }
+  function pause(harness, media) {
+    setPlayer(media ?? harness.media, { paused: true });
+    tell(harness, 'pause', media);
+  }
+  // A page whose song plays with the effect on, or has been paused for so
+  // long that the context sleeps.
+  async function playingHarness(t, options) {
+    const harness = await createContentHarness(options);
+    t.after(() => close(harness));
+    setPlayer(harness.media, { paused: false });
+    await harness.dispatch(ON);
+    // Past the wait that turning the effect on began, so that a test sees
+    // the one it begins itself.
+    await harness.letTimePassHidden(2 * MINUTE);
+    harness.context.asked.length = 0;
+    return harness;
+  }
+  async function sleepingHarness(t, options) {
+    const harness = await playingHarness(t, options);
+    pause(harness);
+    await harness.letTimePassHidden(MINUTE);
+    assert.equal(harness.context.state, 'suspended');
+    harness.context.asked.length = 0;
+    return harness;
+  }
+  function addPlayer(harness, state) {
+    const media = harness.window.document.createElement('audio');
+    setPlayer(media, { duration: 300, mediaKeys: null, readyState: 2, ...state });
+    harness.window.document.body.append(media);
+    return media;
+  }
+
+  for (const [title, stop] of [
+    ['is paused', (harness) => pause(harness)],
+    ['has ended', (harness) => {
+      setPlayer(harness.media, { ended: true });
+      tell(harness, 'ended');
+    }],
+    // Loading another song stops a player without a pause event.
+    ['is unloaded', (harness) => {
+      setPlayer(harness.media, { paused: true });
+      tell(harness, 'emptied');
+    }],
+    ['is taken out of the page', (harness) => harness.media.remove()]
+  ]) {
+    test(`lets the audio context sleep a minute after the song ${title}`, async (t) => {
+      const harness = await playingHarness(t);
+      stop(harness);
+      await harness.letTimePassHidden(MINUTE - 1000);
+      assert.deepEqual(harness.context.asked, []);
+      await harness.letTimePass(2000);
+      assert.deepEqual(harness.context.asked, ['suspend']);
+      // And no more is asked of it for as long as nothing plays.
+      await harness.letTimePassHidden(3 * MINUTE);
+      assert.deepEqual(harness.context.asked, ['suspend']);
+    });
+  }
+
+  test('sleeps with the effect turned off as well', async (t) => {
+    const harness = await playingHarness(t);
+    await harness.dispatch(OFF);
+    pause(harness);
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, ['suspend']);
+    await play(harness);
+    assert.deepEqual(harness.context.asked, ['suspend', 'resume']);
+    assert.deepEqual(outputLevels(harness), [1, 0]);
+  });
+
+  test('leaves shorter pauses alone, however many', async (t) => {
+    const harness = await playingHarness(t);
+    for (let index = 0; index < 5; index++) {
+      pause(harness);
+      await harness.letTimePassHidden(MINUTE - 1000);
+      await play(harness);
+      await harness.letTimePass(1000);
+    }
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, []);
+  });
+
+  // In Chromium a player whose sound goes into the graph moves on only while
+  // the context runs, so one that is waiting for data would wait for ever.
+  for (const [title, state, events] of [
+    ['buffers', { readyState: 1 }, ['waiting']],
+    ['has lost the network', { readyState: 0, networkState: 2 }, ['stalled', 'waiting']],
+    ['seeks', { readyState: 1, seeking: true }, ['seeking']]
+  ]) {
+    test(`keeps the audio context running while the song ${title}`, async (t) => {
+      const harness = await playingHarness(t);
+      // A pause taken back at once, so the wait has begun.
+      pause(harness);
+      await play(harness);
+      setPlayer(harness.media, state);
+      for (const type of events) tell(harness, type);
+      await harness.letTimePassHidden(3 * MINUTE);
+      assert.deepEqual(harness.context.asked, []);
+    });
+  }
+
+  test('keeps running for one player while another is paused', async (t) => {
+    const harness = await playingHarness(t);
+    const other = addPlayer(harness, { paused: false });
+    await waitFor(() => harness.context.sources.length === 2);
+    pause(harness);
+    await harness.letTimePassHidden(2 * MINUTE);
+    assert.deepEqual(harness.context.asked, []);
+
+    pause(harness, other);
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, ['suspend']);
+    // Either one wakes it.
+    await play(harness, other);
+    assert.deepEqual(harness.context.asked, ['suspend', 'resume']);
+  });
+
+  // Each of these has to be enough by itself. The page, or another
+  // extension, can keep any one event from the engine.
+  for (const [title, signal] of [
+    ['its play event', (harness) => tell(harness, 'play')],
+    ['its playing event', (harness) => tell(harness, 'playing')],
+    ['a click', (harness) => harness.window.document.dispatchEvent(new harness.window.Event('click'))],
+    ['no event at all', (harness) => harness.letTimePass(300)]
+  ]) {
+    test(`wakes for a song that starts, from ${title}`, async (t) => {
+      const harness = await sleepingHarness(t);
+      setPlayer(harness.media, { paused: false });
+      await signal(harness);
+      await flushPromises();
+      assert.deepEqual(harness.context.asked, ['resume']);
+      assert.equal(harness.context.state, 'running');
+      // Awake for as long as it plays.
+      await harness.letTimePassHidden(2 * MINUTE);
+      assert.deepEqual(harness.context.asked, ['resume']);
+    });
+  }
+
+  test('wakes for a song that starts just as the context goes to sleep', async (t) => {
+    const harness = await playingHarness(t);
+    pause(harness);
+    // Up to the moment the engine asks, when a browser still says "running".
+    let asked = false;
+    const { suspend } = harness.context;
+    harness.context.suspend = function () {
+      const done = suspend.call(this);
+      assert.equal(this.state, 'running');
+      setPlayer(harness.media, { paused: false });
+      tell(harness, 'play');
+      asked = true;
+      return done;
+    };
+    await harness.letTimePassHidden(MINUTE);
+    assert.ok(asked);
+    await flushPromises();
+    assert.deepEqual(harness.context.asked, ['suspend', 'resume']);
+    assert.equal(harness.context.state, 'running');
+  });
+
+  test('sleeps on through clicks and page changes while nothing plays', async (t) => {
+    const harness = await sleepingHarness(t);
+    const { document, Event } = harness.window;
+    for (let index = 0; index < 3; index++) {
+      document.dispatchEvent(new Event('click'));
+      document.dispatchEvent(new Event('yt-navigate-finish'));
+      // YouTube reuses its player for the next song, at normal speed.
+      harness.media.playbackRate = 1;
+      tell(harness, 'emptied');
+      tell(harness, 'loadedmetadata');
+      await harness.letTimePass(1000);
+    }
+    assert.deepEqual(harness.context.asked, []);
+  });
+
+  // The clock of a sleeping context stands still, so a fade set on it would
+  // only run, and be heard, once the next song has begun.
+  test('wakes for a setting, lets it take effect, and sleeps again', async (t) => {
+    const harness = await sleepingHarness(t);
+    const wet = harness.context.gains[2].gain;
+    await harness.dispatch({ ...ON, settings: { ...SETTINGS, reverb: 100 } });
+    assert.deepEqual(harness.context.asked, ['resume']);
+    assert.equal(wet.value, 0.7);
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, ['resume', 'suspend']);
+
+    // The same settings again, as from a popup that opens, change nothing.
+    await harness.dispatch({ ...ON, settings: { ...SETTINGS, reverb: 100 } });
+    assert.deepEqual(harness.context.asked, ['resume', 'suspend']);
+  });
+
+  test('has the silent gap of a change made asleep behind it when the next song starts', async (t) => {
+    const harness = await sleepingHarness(t);
+    const { context, media } = harness;
+    const processed = outputGains(context)[1].gain;
+    await harness.dispatch({ ...ON, settings: { ...SETTINGS, keepPitch: false } });
+    assert.equal(media.preservesPitch, false);
+    assert.equal(processed.value, 1);
+    await harness.letTimePassHidden(MINUTE);
+    assert.equal(context.state, 'suspended');
+
+    const from = context.currentTime;
+    await play(harness);
+    for (let time = from; time < from + 0.3; time += 0.01) assert.equal(processed.valueAt(time), 1);
+  });
+
+  test('never goes to sleep on a change that is still waiting', async (t) => {
+    const harness = await playingHarness(t);
+    pause(harness);
+    await harness.letTimePassHidden(MINUTE - 20);
+    // Its silent gap begins 40 ms from now.
+    await harness.dispatch({ ...ON, settings: { ...SETTINGS, keepPitch: false } });
+    assert.equal(harness.media.preservesPitch, false);
+    assert.deepEqual(harness.context.asked, []);
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, ['suspend']);
+    assert.deepEqual(outputLevels(harness), [0, 1]);
+  });
+
+  for (const [title, end] of [
+    ['the extension is turned off', (harness) => harness.turnOff()],
+    ['YouTube permission is revoked', (harness) => harness.dispatch({ type: 'YOUTUBE_PERMISSION_REVOKED' })]
+  ]) {
+    test(`puts a sleeping player back when ${title}, and still wakes for it`, async (t) => {
+      const harness = await sleepingHarness(t);
+      await end(harness);
+      // The player's pitch mode changes once the output has faded out.
+      await harness.letTimePass(60);
+      FakeAudioContext.advance(1);
+      assert.equal(harness.media.playbackRate, 1);
+      assert.equal(harness.media.preservesPitch, false);
+      assert.deepEqual(outputLevels(harness), [1, 0]);
+      await harness.letTimePassHidden(MINUTE);
+      assert.deepEqual(harness.context.asked, ['resume', 'suspend']);
+
+      await play(harness);
+      assert.deepEqual(harness.context.asked, ['resume', 'suspend', 'resume']);
+      assert.deepEqual(outputLevels(harness), [1, 0]);
+    });
+  }
+
+  test('wakes for a player that is put back into the page playing', async (t) => {
+    const harness = await sleepingHarness(t);
+    const source = harness.context.sources[0];
+    harness.media.remove();
+    await waitFor(() => source.connections.length === 0);
+    // It starts before the engine has seen that it is back.
+    harness.window.document.body.append(harness.media);
+    await play(harness);
+    assert.deepEqual(harness.context.asked, []);
+    await waitFor(() => source.connections.length > 0);
+    assert.deepEqual(harness.context.asked, ['resume']);
+  });
+
+  for (const [title, paused] of [['playing', false], ['paused', true]]) {
+    test(`wakes for a new player that is ${title}`, async (t) => {
+      const harness = await sleepingHarness(t);
+      addPlayer(harness, { paused });
+      await waitFor(() => harness.context.sources.length === 2);
+      assert.deepEqual(harness.context.asked, ['resume']);
+      await harness.letTimePassHidden(MINUTE + 1000);
+      // The paused one's fade-in has run by now.
+      assert.deepEqual(harness.context.asked, paused ? ['resume', 'suspend'] : ['resume']);
+    });
+  }
+
+  // resume() can be refused, or wait for as long as the browser likes. The
+  // context then waits for the page, as one the browser never let start.
+  for (const [title, answer] of [
+    ['refuses', () => Promise.reject(new Error('NotAllowedError'))],
+    ['does not answer', () => new Promise(() => {})]
+  ]) {
+    test(`asks again at the next sign of the song when the browser ${title}`, async (t) => {
+      const harness = await sleepingHarness(t);
+      const { context } = harness;
+      context.held = answer();
+      setPlayer(harness.media, { paused: false });
+      tell(harness, 'play');
+      await harness.letTimePass(1000);
+      assert.deepEqual(context.asked, ['resume']);
+      tell(harness, 'playing');
+      await harness.letTimePassHidden(MINUTE);
+      // Not over and over: Chromium keeps every request, and warns of each.
+      assert.deepEqual(context.asked, ['resume', 'resume']);
+
+      context.held = null;
+      harness.window.document.dispatchEvent(new harness.window.Event('click'));
+      await flushPromises();
+      assert.equal(context.state, 'running');
+    });
+  }
+
+  test('still starts a context the browser held back at a click, with nothing playing', async (t) => {
+    const harness = await playingHarness(t);
+    pause(harness);
+    harness.context.state = 'suspended';
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, []);
+    harness.window.document.dispatchEvent(new harness.window.Event('click'));
+    assert.deepEqual(harness.context.asked, ['resume']);
+    await harness.letTimePassHidden(MINUTE);
+    assert.deepEqual(harness.context.asked, ['resume', 'suspend']);
+  });
+
+  // Firefox's players don't wait for the context, so a song that woke it
+  // would lose its beginning while the sound device opens.
+  test('keeps the audio context running in Firefox', async (t) => {
+    const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+    pause(harness);
+    await harness.letTimePassHidden(3 * MINUTE);
+    assert.deepEqual(harness.context.asked, []);
+  });
+
+  // The effect's nodes, turned off. Whether the song goes into them, and
+  // whether they lead to the speakers.
+  function effectNodes(harness) {
+    const { context } = harness;
+    const [bypass, processed] = [context.gains[7], context.gains[8]];
+    const leads = (node, target) => node.connections.some((connection) => connection.target === target);
+    // The unchanged path is never taken apart.
+    assert.ok(leads(context.sources[0], bypass) && leads(bypass, context.destination));
+    return {
+      levels: [bypass.gain.value, processed.gain.value],
+      fed: leads(context.sources[0], context.gains[0]),
+      heard: leads(processed, context.destination)
+    };
+  }
+
+  for (const [title, options] of [['Chromium', {}], ['Firefox', { userAgent: FIREFOX_AGENT }]]) {
+    test(`takes the effect's nodes out of the graph a while after it is turned off, in ${title}`, async (t) => {
+      const harness = await playingHarness(t, options);
+      await harness.dispatch(OFF);
+      await harness.letTimePassHidden(MINUTE - 1000);
+      assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: true, heard: true });
+      // First the song, so that nothing of it is left in them, then the rest.
+      await harness.letTimePass(1000);
+      assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: false, heard: true });
+      await harness.letTimePassHidden(MINUTE);
+      assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: false, heard: false });
+
+      // Back in the graph while the effect is still silent, so nothing jumps.
+      const processed = harness.context.gains[8].gain;
+      const now = harness.context.currentTime;
+      await harness.dispatch(ON, { advance: 0 });
+      assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: true, heard: true });
+      assert.ok(largestStep(processed, now, now + 0.3) <= 0.1 + 1e-9);
+      FakeAudioContext.advance(1);
+      assert.deepEqual(effectNodes(harness), { levels: [0, 1], fed: true, heard: true });
+      await harness.letTimePassHidden(3 * MINUTE);
+      assert.deepEqual(effectNodes(harness), { levels: [0, 1], fed: true, heard: true });
+    });
+  }
+
+  for (const [title, wait] of [
+    ['at once', 0],
+    ['before the song has stopped going into it', MINUTE / 2],
+    ['before its nodes have left the graph', 1.5 * MINUTE]
+  ]) {
+    test(`keeps the effect whole when it is turned on again ${title}`, async (t) => {
+      const harness = await playingHarness(t);
+      await harness.dispatch(OFF);
+      await harness.letTimePassHidden(wait);
+      await harness.dispatch(ON);
+      await harness.letTimePassHidden(3 * MINUTE);
+      assert.deepEqual(effectNodes(harness), { levels: [0, 1], fed: true, heard: true });
+    });
+  }
+
+  // Every start of a song runs the engine again, with the effect off too.
+  test('takes them out as soon when songs start in the meantime', async (t) => {
+    const harness = await playingHarness(t);
+    await harness.dispatch(OFF);
+    for (let index = 0; index < 4; index++) {
+      await harness.letTimePassHidden(MINUTE / 2);
+      await play(harness);
+    }
+    assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: false, heard: false });
+    await harness.letTimePassHidden(3 * MINUTE);
+    assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: false, heard: false });
+  });
+
+  // A change still waiting for a player that has left the page ends after it
+  // has left, and must take nothing out then: there is nothing connected.
+  test('leaves a player out of the page alone when its waiting change ends', async (t) => {
+    const harness = await playingHarness(t);
+    const source = harness.context.sources[0];
+    const changes = holdPlayerChanges(harness.window);
+    await harness.dispatch({ ...ON, settings: { ...SETTINGS, keepPitch: false } });
+    assert.equal(changes.waiting, 1);
+    harness.media.remove();
+    await waitFor(() => source.connections.length === 0);
+    await harness.dispatch(OFF);
+    changes.end();
+    await harness.letTimePassHidden(3 * MINUTE);
+    assert.equal(source.connections.length, 0);
+  });
+
+  test('takes the effect out for a player that left the page and came back with it off', async (t) => {
+    const harness = await playingHarness(t);
+    const source = harness.context.sources[0];
+    await harness.dispatch(OFF);
+    // Out of the page for longer than the wait, which must come to nothing.
+    harness.media.remove();
+    await waitFor(() => source.connections.length === 0);
+    await harness.letTimePassHidden(3 * MINUTE);
+    assert.equal(source.connections.length, 0);
+    setPlayer(harness.media, { paused: false });
+    harness.window.document.body.append(harness.media);
+    await waitFor(() => source.connections.length > 0);
+    assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: true, heard: true });
+    await harness.letTimePassHidden(2 * MINUTE);
+    assert.deepEqual(effectNodes(harness), { levels: [1, 0], fed: false, heard: false });
+  });
+
   test('initializes safely before the document body exists', async (t) => {
     const harness = await createContentHarness({ withMedia: false, withoutBody: true });
     t.after(() => close(harness));
