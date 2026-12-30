@@ -58,7 +58,7 @@ system_profiler SPBluetoothDataType  # "State: Off" when Bluetooth is off
 ```
 
 2. Ask the owner, with the question tool, whether to start now. Say that
-   the run takes about 3 minutes, name the output, and say whether the
+   the run takes about 4.5 minutes, name the output, and say whether the
    tone will be heard. If the output isn't the muted speakers with
    Bluetooth off, ask the owner to set that first. The owner may choose
    another output instead; the run then plays the tone aloud through it. An

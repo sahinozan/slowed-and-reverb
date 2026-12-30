@@ -20,7 +20,7 @@ and results", and in this README's longer form at `c61a674`.
 ```sh
 npx playwright install --no-shell chromium   # once, as for npm run test:e2e
 npm run test:audio:chromium                  # the suite in Playwright's Chromium, about 4 minutes
-npm run test:audio:firefox                   # the suite in the installed Firefox, about 3 minutes
+npm run test:audio:firefox                   # the suite in the installed Firefox, about 4.5 minutes
 npm run test:audio-trial:chromium            # the trial in Chromium, about 1 minute
 npm run test:audio-trial:firefox             # the trial in Firefox, about 45 seconds
 ```
