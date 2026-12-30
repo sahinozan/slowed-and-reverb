@@ -179,25 +179,38 @@
     return true;
   });
 
-  const restoreRevision = stateRevision;
-  api.runtime
-    .sendMessage({ type: 'GET_TAB_STATE', url: location.origin })
-    .catch(() => null)
-    .then((remembered) => {
-      if (stateRevision !== restoreRevision) return;
-      if (remembered) {
-        settings = { ...NEUTRAL_SETTINGS, ...remembered.settings };
-        enabled = Boolean(remembered.enabled);
-      }
-      // A tab with nothing remembered is reported once, also with the effect
-      // off: the popup turns the effect on in a tab it finds no memory of.
-      if (!remembered) reported = null;
-      applyToEngine();
-    });
+  // Chromium can load this page ahead of time, while the tab still shows
+  // another one. The background script would then answer for that page, and
+  // store a report for it. So this starts once the page is shown, and until
+  // then the effect is off, which isn't reported.
+  function start() {
+    if (!api.runtime?.id) return;
+    const restoreRevision = stateRevision;
+    api.runtime
+      .sendMessage({ type: 'GET_TAB_STATE', url: location.origin })
+      .catch(() => null)
+      .then((remembered) => {
+        if (stateRevision !== restoreRevision) return;
+        if (remembered) {
+          settings = { ...NEUTRAL_SETTINGS, ...remembered.settings };
+          enabled = Boolean(remembered.enabled);
+        }
+        // A tab with nothing remembered is reported once, also with the
+        // effect off: the popup turns the effect on in a tab it finds no
+        // memory of.
+        if (!remembered) reported = null;
+        applyToEngine();
+      });
 
-  api.runtime
-    .sendMessage({ type: 'SPOTIFY_BRIDGE_READY', origin: location.origin })
-    .catch(() => {});
+    api.runtime
+      .sendMessage({ type: 'SPOTIFY_BRIDGE_READY', origin: location.origin })
+      .catch(() => {});
+  }
+  if (document.prerendering) {
+    document.addEventListener('prerenderingchange', start, { once: true });
+  } else {
+    start();
+  }
 
   // The page's engine checks with this event that the extension is still
   // running, and turns itself off when nothing answers (see spotify-main.js).

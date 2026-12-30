@@ -278,9 +278,11 @@ describe('Spotify isolated bridge', () => {
 
 // The bridge next to the real background script, with a test in the engine's
 // place. `remembered` is what the background script has stored for the tab.
+// With `ahead`, Chromium loads the page ahead of time while the tab still
+// shows the page at that address, until show() is called.
 const TAB = { id: 7, url: 'https://open.spotify.com/' };
 
-function openReportingTab(t, { remembered, backgroundAnswers = true } = {}) {
+function openReportingTab(t, { remembered, backgroundAnswers = true, ahead } = {}) {
   const dom = new JSDOM('<!doctype html><body></body>', {
     url: TAB.url,
     runScripts: 'outside-only'
@@ -297,16 +299,21 @@ function openReportingTab(t, { remembered, backgroundAnswers = true } = {}) {
   });
   loadScript('extension/background.js', { chrome: background.api });
 
-  const tab = { background, backgroundHears: true };
+  const tab = { background, backgroundHears: true, toEngine: [] };
+  let shown = ahead ?? TAB.url;
   const page = createBrowserApi({
     async onRuntimeMessage(message) {
       if (!tab.backgroundHears) throw new Error('Receiving end does not exist.');
       if (!backgroundAnswers) return new Promise(() => {});
-      return dispatchRuntimeMessage(background.events.runtimeMessage, message, { id: 'example', tab: TAB });
+      return dispatchRuntimeMessage(background.events.runtimeMessage, message, {
+        id: 'example',
+        tab: { ...TAB, url: shown }
+      });
     }
   });
   window.chrome = page.api;
-  window.postMessage = () => {};
+  window.postMessage = (message) => tab.toEngine.push(message);
+  if (ahead) window.document.prerendering = true;
   const fromEngine = async (data) => {
     window.dispatchEvent(new window.MessageEvent('message', {
       data: { channel: 'SLOWED_REVERB_SPOTIFY', version: VERSION, ...data },
@@ -325,6 +332,8 @@ function openReportingTab(t, { remembered, backgroundAnswers = true } = {}) {
         processingActive: false,
         ...state
       }),
+    // Everything said to the background script so far.
+    asked: () => page.calls.runtimeMessages,
     // The reports since this was last asked.
     reports: () =>
       page.calls.runtimeMessages
@@ -343,6 +352,12 @@ function openReportingTab(t, { remembered, backgroundAnswers = true } = {}) {
       await tab.status(status);
       // Without the engine's answer the bridge waits a second for it.
       return Promise.race([answer, flushPromises().then(() => 'still waiting')]);
+    },
+    async show() {
+      shown = TAB.url;
+      window.document.prerendering = false;
+      window.document.dispatchEvent(new window.Event('prerenderingchange'));
+      await flushPromises();
     },
     showAgain(persisted) {
       const event = new window.Event('pageshow');
@@ -524,6 +539,51 @@ describe('Spotify reports to the background script', () => {
     delete tab.api.runtime.id;
     tab.showAgain(true);
     assert.deepEqual(tab.reports(), []);
+  });
+
+  test('wait for a page loaded ahead of time to be shown, and leave the page before it alone', async (t) => {
+    const youtube = { origin: 'https://www.youtube.com', enabled: true, settings: SETTINGS };
+    const tab = openReportingTab(t, {
+      ahead: 'https://www.youtube.com/watch?v=one',
+      remembered: youtube
+    });
+    await tab.ready();
+    await tab.status({ playerDetected: false });
+    assert.deepEqual(tab.reports(), []);
+    assert.deepEqual(tab.record(), youtube);
+
+    await tab.show();
+    await tab.status();
+    assert.deepEqual(tab.reports(), [OFF]);
+    assert.equal(tab.record().origin, 'https://open.spotify.com');
+    assert.equal(tab.record().enabled, false);
+    // The effect was on in the page before, not in this one.
+    assert.deepEqual(tab.toEngine.filter(({ enabled }) => enabled), []);
+  });
+
+  test('bring back the effect as it was when a page loaded ahead of time is shown', async (t) => {
+    const tab = openReportingTab(t, {
+      ahead: 'https://open.spotify.com/album/one',
+      remembered: { enabled: true, settings: SETTINGS }
+    });
+    await tab.ready();
+    await tab.status({ playerDetected: false });
+    assert.deepEqual(tab.reports(), []);
+
+    // The page in front is still in use.
+    tab.background.session.data['tabState:7'].settings = { ...SETTINGS, reverb: 60 };
+    await tab.show();
+    await tab.status({ playerDetected: false });
+    assert.deepEqual(tab.reports(), [WAITING]);
+    assert.equal(tab.toEngine.at(-1).enabled, true);
+    assert.equal(tab.toEngine.at(-1).settings.reverb, 60);
+  });
+
+  test('ask nothing when the extension was turned off before the page loaded ahead of time is shown', async (t) => {
+    const tab = openReportingTab(t, { ahead: 'https://www.youtube.com/' });
+    delete tab.api.runtime.id;
+    await tab.show();
+    assert.deepEqual(tab.asked(), []);
   });
 });
 
