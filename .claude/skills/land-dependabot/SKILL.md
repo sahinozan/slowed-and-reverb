@@ -5,7 +5,7 @@ description: Steps for checking and landing one of Dependabot's pull requests (u
 
 # Landing a Dependabot pull request
 
-Dependabot opens grouped pull requests each week: the browser drivers
+Dependabot opens grouped pull requests each month: the browser drivers
 (`@playwright/test`, `puppeteer-core`), the other development tools, and the
 GitHub Actions (`.github/dependabot.yml`). Nothing merges them by itself.
 Take one at a time: each merge changes `main` under the others.

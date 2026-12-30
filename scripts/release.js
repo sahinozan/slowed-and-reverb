@@ -403,7 +403,7 @@ function count(log, pattern) {
 // the results reporter, and stops if the scripts no longer match.
 const TEST_SCRIPTS = {
   check: 'npm run lint && npm test && npm run lint:firefox',
-  test: 'node --test --test-concurrency=1',
+  test: 'node --test --test-concurrency=4',
   'test:firefox': 'npm run build:firefox && node --test e2e/firefox-shutdown.js'
 };
 

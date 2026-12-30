@@ -26,13 +26,22 @@ function releasedAs(source, version) {
   return source.replace(pattern, `const VERSION = ${JSON.stringify(version) ?? 'undefined'};`);
 }
 
+// Keeps a link from one fake to another out of what Node prints and
+// compares. A failed assert.equal or assert.deepEqual prints both sides whole,
+// and through these links a node leads to every other node over and over:
+// one such failure took 70 GB of memory before it ended. The memory isn't on
+// V8's heap, so --max-old-space-size doesn't stop it.
+function hide(object, name, value) {
+  Object.defineProperty(object, name, { value, writable: true, configurable: true, enumerable: false });
+}
+
 // Follows Web Audio's automation rules closely enough to hear a jump: each
 // setting keeps its scheduled events and reports its value at its context's
 // current time. Tests move that clock themselves. `ramps` records each ramp's
 // target and end time.
 class FakeAudioParam {
   constructor(context) {
-    this.context = context;
+    hide(this, 'context', context);
     this.intrinsic = 0;
     this.events = [];
     this.ramps = [];
@@ -82,9 +91,14 @@ class FakeAudioParam {
 }
 
 class FakeAudioNode {
+  static made = 0;
+
   constructor(type, context) {
     this.type = type;
-    this.connections = [];
+    // Different for every node, so two nodes never compare as equal even
+    // though their connections are left out of the comparison.
+    this.id = ++FakeAudioNode.made;
+    hide(this, 'connections', []);
     this.gain = new FakeAudioParam(context);
     this.frequency = new FakeAudioParam(context);
     this.Q = new FakeAudioParam(context);
