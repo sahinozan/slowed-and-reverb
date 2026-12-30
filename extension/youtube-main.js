@@ -117,6 +117,9 @@
   let impulseResponse = null;
   let saturationCurve = null;
   const pipelines = new WeakMap();
+  // Players whose speed and pitch mode the effect has set. Until then both are
+  // the page's own, such as a speed chosen in YouTube's player.
+  const changedPlayers = new WeakSet();
   const activePipelines = new Map();
   const pendingMetadata = new WeakSet();
   let mediaProcessTimer = null;
@@ -489,6 +492,7 @@
   }
 
   function setPlayback(media, speed, keepPitch) {
+    changedPlayers.add(media);
     media.playbackRate = speed;
     setPitchMode(media, keepPitch);
   }
@@ -516,9 +520,9 @@
       pipeline.pendingPlayback = null;
       // A change to the effect is made only while the effect is on and the
       // extension is there. Turning either off replaces a waiting change
-      // with the one that puts the player back, except for a player it
-      // can't reach just then (out of the page, or one too many), whose
-      // waiting change ends here.
+      // with the one that puts the player back, except for a player the
+      // effect hasn't changed yet or one it can't reach just then (out of
+      // the page, or one too many), whose waiting change ends here.
       if (enabled && !(bridgeConnected && effectEnabled)) {
         setPipelineEnabled(pipeline, false);
         return;
@@ -711,6 +715,13 @@
         // (changePlayback).
         setPipelineEnabled(pipeline, false);
       }
+      return;
+    }
+
+    // The page's own speed and pitch mode stay. The effect's first change, if
+    // it is still waiting, ends by itself (changePlayback).
+    if (!effectEnabled && !changedPlayers.has(media)) {
+      if (pipeline && connectPipeline(media, pipeline)) setPipelineEnabled(pipeline, false);
       return;
     }
 

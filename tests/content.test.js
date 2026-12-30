@@ -652,6 +652,152 @@ describe('content script audio processing', () => {
     assert.equal(harness.media.preservesPitch, false);
   });
 
+  // A speed chosen in YouTube's own player, which keeps the pitch, is the
+  // page's until the effect has changed that player (issue #229).
+  const EFFECT_OFF = {
+    type: 'UPDATE_AUDIO',
+    settings: { speed: 1, reverb: 0, echo: 0, pan: 0, width: 100, keepPitch: false, saturation: 0, eqLow: 0, eqMid: 0, eqHigh: 0 },
+    enabled: false
+  };
+  const EFFECT_ON = { type: 'UPDATE_AUDIO', settings: PITCH_FOLLOWS, enabled: true };
+  const playback = ({ playbackRate, preservesPitch }) => ({ playbackRate, preservesPitch });
+  const YOUTUBES_OWN = { playbackRate: 1.5, preservesPitch: true };
+  const PUT_BACK = { playbackRate: 1, preservesPitch: false };
+
+  function addNextPlayer(harness) {
+    const media = harness.window.document.createElement('video');
+    Object.defineProperties(media, {
+      duration: { configurable: true, value: 300 },
+      mediaKeys: { configurable: true, value: null },
+      readyState: { configurable: true, value: 2 }
+    });
+    Object.assign(media, YOUTUBES_OWN);
+    harness.window.document.body.append(media);
+    return media;
+  }
+
+  test("leaves the speed set in YouTube's own player alone while the effect was never on", async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    const { document, Event } = harness.window;
+    // The scripts going into the page change nothing yet.
+    assert.deepEqual(playback(harness.media), { playbackRate: 1, preservesPitch: true });
+    harness.media.playbackRate = 1.5;
+
+    // What the popup does when it opens.
+    await harness.dispatch({ type: 'GET_STATE' });
+    await harness.dispatch(EFFECT_OFF);
+    assert.deepEqual(playback(harness.media), YOUTUBES_OWN);
+
+    // The next song, in the same player and in another.
+    document.dispatchEvent(new Event('yt-navigate-finish'));
+    harness.media.dispatchEvent(new Event('play'));
+    const next = addNextPlayer(harness);
+    await harness.dispatch(EFFECT_OFF);
+    await harness.turnOff();
+    assert.deepEqual(playback(harness.media), YOUTUBES_OWN);
+    assert.deepEqual(playback(next), YOUTUBES_OWN);
+    assert.equal(harness.context, undefined);
+  });
+
+  test('leaves a player alone that was still loading when the effect was turned off', async (t) => {
+    const harness = await createContentHarness({ readyState: 0 });
+    t.after(() => close(harness));
+    const { media, window } = harness;
+    media.playbackRate = 1.5;
+    await harness.dispatch(EFFECT_ON);
+    await harness.dispatch(EFFECT_OFF);
+
+    Object.defineProperty(media, 'readyState', { configurable: true, value: 2 });
+    for (const type of ['loadedmetadata', 'loadeddata']) media.dispatchEvent(new window.Event(type));
+    assert.deepEqual(playback(media), YOUTUBES_OWN);
+
+    // Once the effect has changed it, turning the effect off puts it back.
+    await harness.dispatch(EFFECT_ON);
+    assert.equal(media.playbackRate, SETTINGS.speed);
+    await harness.dispatch(EFFECT_OFF);
+    assert.deepEqual(playback(media), PUT_BACK);
+  });
+
+  // The first change waits for the output to fade out like any other. By
+  // then the player's sound goes through the graph, so it has to come back
+  // through the unchanged path.
+  for (const [what, turnOff] of [
+    ['effect', (harness) => harness.dispatch(EFFECT_OFF)],
+    ['extension', (harness) => harness.turnOff()]
+  ]) {
+    test(`leaves a player alone when the ${what} is turned off before its first change`, async (t) => {
+      const harness = await createContentHarness();
+      t.after(() => close(harness));
+      harness.media.playbackRate = 1.5;
+      const changes = holdPlayerChanges(harness.window);
+      await harness.dispatch(EFFECT_ON, { advance: 0 });
+      assert.equal(changes.waiting, 1);
+      await turnOff(harness);
+      changes.end();
+
+      assert.deepEqual(playback(harness.media), YOUTUBES_OWN);
+      FakeAudioContext.advance(1);
+      assert.deepEqual(outputLevels(harness), [1, 0]);
+    });
+  }
+
+  test('leaves a player alone whose sound could not be captured', async (t) => {
+    const harness = await createContentHarness({ mediaSourceError: new Error('captured already') });
+    t.after(() => close(harness));
+    harness.media.playbackRate = 1.5;
+
+    assert.equal((await harness.dispatch(EFFECT_ON)).success, false);
+    await harness.dispatch(EFFECT_OFF);
+    assert.deepEqual(playback(harness.media), YOUTUBES_OWN);
+  });
+
+  test('puts back only the players the effect has changed, also one that was out of the page', async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    const { document, Event } = harness.window;
+    await harness.dispatch(EFFECT_ON);
+    const source = harness.context.sources[0];
+    harness.media.remove();
+    await waitFor(() => source.connections.length === 0);
+    await harness.dispatch(EFFECT_OFF);
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
+
+    // The next song's player, and the one before it back in the page.
+    const next = addNextPlayer(harness);
+    document.body.append(harness.media);
+    document.dispatchEvent(new Event('yt-navigate-finish'));
+    assert.deepEqual(playback(harness.media), PUT_BACK);
+    assert.deepEqual(playback(next), YOUTUBES_OWN);
+    assert.equal(harness.context.sources.length, 1);
+  });
+
+  // The effect's first change to a player comes right after its capture, and
+  // the silence for the capture covers both.
+  test("stays silent while Firefox first takes over a player at YouTube's own speed", async (t) => {
+    const harness = await createContentHarness({ userAgent: FIREFOX_AGENT });
+    t.after(() => close(harness));
+    harness.media.playbackRate = 1.5;
+    await harness.dispatch(EFFECT_OFF);
+    const changes = holdPlayerChanges(harness.window);
+    await harness.dispatch(EFFECT_ON, { advance: 0 });
+    assert.equal(changes.waiting, 1);
+    assert.deepEqual(playback(harness.media), YOUTUBES_OWN);
+    harness.context.currentTime = 0.04;
+    changes.end();
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
+
+    const [unchanged, processed] = outputGains(harness.context);
+    for (const time of [0.04, 0.1, 0.2, 0.25]) {
+      assert.equal(unchanged.gain.valueAt(time), 0);
+      assert.equal(processed.gain.valueAt(time), 0);
+    }
+    assert.equal(unchanged.gain.valueAt(0.3), 0);
+    assert.equal(processed.gain.valueAt(0.3), 1);
+    // The 25 ms fade-in, and no jump.
+    assert.ok(largestStep(processed.gain, 0, 0.4) <= 0.04 + 1e-9);
+  });
+
   test('reconnects captured media unchanged after the extension is turned off', async (t) => {
     const harness = await createContentHarness();
     t.after(() => close(harness));
