@@ -217,7 +217,10 @@ function setTabIcon(tabId, enabled) {
 }
 
 // For a tab that loads a page: the browser has taken its icon away, and
-// shows the manifest's.
+// shows the manifest's. That is the one for "off", which a load sets as well
+// (tabs.onUpdated), so for now nothing goes wrong without this. Once a load
+// leaves the icon to the browser, as pull request #238 has it, a tab whose
+// effect comes back would keep the icon for "off".
 function forgetTabIcon(tabId) {
   const icon = tabIcons.get(tabId);
   if (icon) icon.enabled = null;
@@ -240,7 +243,8 @@ async function ensureContentScript(tabId) {
 // left, so they are put in only when they are missing: nothing answers in a
 // page that has just loaded, or once the extension was updated or turned off
 // and on, and content.js answers 'unsupported' when the audio engine isn't
-// there. Putting them in twice does no harm.
+// there. The engine gives that answer too, when it can't take over the page's
+// player, and then they go in again: putting them in twice does no harm.
 async function askYouTubeTab(tabId, url, message) {
   const ask = () => api.tabs.sendMessage(tabId, message).catch(() => null);
 

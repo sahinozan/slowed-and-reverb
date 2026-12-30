@@ -720,6 +720,31 @@ describe('popup behavior', () => {
     }
   });
 
+  // The user has just allowed YouTube, or left Spotify for it.
+  test('takes away the panel that asks for access when nothing in the page answers', async (t) => {
+    const youtube = 'https://www.youtube.com/watch?v=example';
+    const cases = [
+      { panel: 'youtube-permission-panel', url: youtube, manifest: { browser_specific_settings: { gecko: {} } } },
+      { panel: 'spotify-permission-panel', url: 'https://open.spotify.com/track/example' }
+    ];
+
+    for (const { panel, url, manifest } of cases) {
+      const activeTab = { id: 9, url };
+      const page = createYouTubePage({ accessible: false });
+      const harness = await createPopupHarness({ activeTab, manifest, page });
+      t.after(() => close(harness));
+      const document = harness.window.document;
+      assert.equal(document.getElementById(panel).hidden, false, panel);
+
+      activeTab.url = youtube;
+      if (manifest) document.getElementById('youtube-permission-btn').click();
+      else await harness.api.runtime.sendMessage({ type: 'SHORTCUT_APPLIED', tabId: 9 });
+      for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+      assert.equal(harness.calls.executeScript.length > 0, true, panel);
+      assert.equal(document.getElementById(panel).hidden, true, panel);
+    }
+  });
+
   test('has the background script set the icon, so that a later change sets it right', async (t) => {
     const page = createYouTubePage({ engine: true, bridge: true, enabled: true, settings: SLOWED });
     const harness = await createPopupHarness({ page });
@@ -2944,6 +2969,40 @@ describe('popup behavior', () => {
       assert.equal(tab.state.settings.speed, 1.21);
       assert.equal(tab.state.settings.reverb, 0);
       assert.equal(shown(harness).bar, 'Current Preset: Custom');
+    });
+
+    // The popup's first look finds no scripts in the page. The shortcut is
+    // made while the popup puts them in, and the word of it is still on its
+    // way when the popup shows the tab and sends a change.
+    test('pressed while the scripts go into the page: the next change is made on top of it', async (t) => {
+      const page = createYouTubePage();
+      let letIn;
+      const harness = await createPopupHarness({
+        page,
+        beforeLoad(window) {
+          const { runtime, scripting } = window.chrome;
+          const put = scripting.executeScript.bind(scripting);
+          scripting.executeScript = async (details) => {
+            if (!letIn) await new Promise((resolve) => { letIn = resolve; });
+            return put(details);
+          };
+          const send = runtime.sendMessage.bind(runtime);
+          runtime.sendMessage = async (message) =>
+            message.type === 'SHORTCUT_APPLIED' ? new Promise(() => {}) : send(message);
+        }
+      });
+      t.after(() => close(harness));
+
+      await harness.events.command.emit('toggle-nightcore');
+      await settle();
+      assert.equal(page.settings.speed, 1.2);
+      letIn();
+      await settle();
+      assert.equal(shown(harness).speed, '1.20');
+
+      harness.window.document.getElementById('speed-up-btn').click();
+      await settle();
+      assert.equal(page.settings.speed, 1.21);
     });
 
     // Reports are left alone while the popup waits for a reload, and only
