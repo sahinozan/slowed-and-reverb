@@ -229,6 +229,9 @@
       // A newer change from the popup wins over the remembered state.
       if (stateRevision !== restoreRevision) return;
       if (remembered?.enabled) {
+        // A change of its own: an engine heard before this has been told
+        // "off", and its answer to that may still be on the way.
+        stateRevision++;
         currentSettings = remembered.settings;
         effectEnabled = true;
       }

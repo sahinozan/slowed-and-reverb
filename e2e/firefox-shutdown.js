@@ -89,10 +89,16 @@ function addTestDriver(extensionDir) {
     // Neither can be asked while one page gives way to another.
     const askPage = (asked) => asked.catch(() => null);
     return Promise.all([
-      browser.tabs.get(tabId),
+      browser.tabs.get(tabId).then(async (tab) => ({ ...tab, remembered: await recallTabState(tabId, tab.url) })),
       askPage(browser.scripting.executeScript({ target: { tabId }, func: () => document.getElementById('player')?.playbackRate })),
       askPage(browser.tabs.sendMessage(tabId, { type: 'GET_STATE' }))
-    ]).then(([tab, player, state]) => ({ status: tab.status, rate: player?.[0].result ?? null, active: state?.processingActive ?? false }));
+    ]).then(([tab, player, state]) => ({
+      status: tab.status,
+      rate: player?.[0].result ?? null,
+      active: state?.processingActive ?? false,
+      enabled: state?.enabled ?? false,
+      remembered: tab.remembered?.enabled ?? false
+    }));
   }
   if (message.site === 'tab-goes') {
     const { tabId, url } = message.state;
@@ -642,7 +648,7 @@ test('turns the effect on in a page that is still loading in Firefox', async () 
     await waitFor(
       async () => {
         state = await ask('tab-playback', { tabId });
-        return state.status === 'complete' && state.rate === SETTINGS.speed && state.active;
+        return state.status === 'complete' && state.rate === SETTINGS.speed && state.active && state.enabled && state.remembered;
       },
       5_000,
       `the player didn't get the effect when the page had ${when}`,
