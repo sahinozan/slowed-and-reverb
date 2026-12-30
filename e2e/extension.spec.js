@@ -403,10 +403,12 @@ for (const [site, main, isolated] of [
     const states = () => page.evaluate(() => window.contexts.map(({ state }) => state));
     const time = () => page.evaluate(() => document.getElementById('player').currentTime);
     const pause = () => page.evaluate(() => document.getElementById('player').pause());
+    // The time a player reports creeps on a little before it stands still, so
+    // it has to move further than that.
     const playsOn = async () => {
+      await expect.poll(states).toEqual(['running']);
       const from = await time();
-      await expect.poll(time).not.toBe(from);
-      expect(await states()).toEqual(['running']);
+      await expect.poll(async () => Math.abs((await time()) - from)).toBeGreaterThan(0.2);
     };
 
     await playLooped(page);
