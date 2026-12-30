@@ -201,6 +201,27 @@ const HISTORY = [
     expect: [{ code: 'click', during: 'during overlapping changes' }]
   },
   {
+    // Not a defect from the past: the control for feeding the reverb only
+    // while it is in use. With reverb at 0 it is out of the graph, and one
+    // that didn't come back when it is turned up would leave the song dry
+    // with nothing else wrong.
+    id: 'reverb-stays-out',
+    commit: null,
+    defect: 'No reverb when it is turned up from 0 during a song: it was never put back into the graph',
+    kind: 'surrogate',
+    note: 'Never shipped. The engines no longer connect the reverb when a setting uses it.',
+    browsers: both,
+    check: 'the reverb as heard',
+    sites: ['youtube', 'spotify'],
+    mutations: ['youtube-main.js', 'spotify-main.js'].map((file) => ({
+      file,
+      find: 'if (wanted[setting] > 0) startBranch(branch);',
+      replace: 'if (wanted[setting] > 0) continue;',
+      label: 'a branch taken into use is not connected'
+    })),
+    expect: [{ code: 'channel-silent', during: 'after the song with reverb' }]
+  },
+  {
     id: '74032cc',
     commit: '74032cc',
     defect: "Spotify skipped every 12 to 13 s in Firefox: its own speed resets were undone by a change the engine hid with silence",

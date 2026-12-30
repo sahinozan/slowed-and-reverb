@@ -119,15 +119,48 @@ class FakeAudioNode {
   }
 
   disconnect(target) {
+    // As browsers do.
+    if (target && !this.connections.some((connection) => connection.target === target)) {
+      throw new Error(`InvalidAccessError: the ${this.type} isn't connected to that ${target.type}`);
+    }
     this.connections = target
       ? this.connections.filter((connection) => connection.target !== target)
       : [];
   }
 }
 
+// The reverb. `builds` counts the impulse responses it was given: browsers
+// take a few milliseconds of the page's time to take one in, and hold about
+// 20 MB for it until `buffer` is null again.
+class FakeConvolver extends FakeAudioNode {
+  builds = 0;
+  #sampleRate;
+  #buffer = null;
+
+  constructor(context) {
+    super('convolver', context);
+    this.#sampleRate = context.sampleRate;
+  }
+
+  get buffer() {
+    return this.#buffer;
+  }
+
+  set buffer(buffer) {
+    if (buffer) {
+      if (buffer.sampleRate !== this.#sampleRate) {
+        throw new Error(`NotSupportedError: a buffer at ${buffer.sampleRate} Hz in a context at ${this.#sampleRate} Hz`);
+      }
+      this.builds++;
+    }
+    this.#buffer = buffer;
+  }
+}
+
 class FakeAudioContext {
   static instances = [];
   static mediaSourceError = null;
+  static sampleRate = 20;
 
   // Lets time pass on every audio clock, so scheduled changes complete.
   static advance(seconds) {
@@ -135,7 +168,7 @@ class FakeAudioContext {
   }
 
   constructor() {
-    this.sampleRate = 20;
+    this.sampleRate = FakeAudioContext.sampleRate;
     this.currentTime = 0;
     this.state = 'running';
     this.destination = new FakeAudioNode('destination', this);
@@ -147,6 +180,8 @@ class FakeAudioContext {
     this.panners = [];
     this.waveShapers = [];
     this.buffers = [];
+    this.convolvers = [];
+    this.delays = [];
     FakeAudioContext.instances.push(this);
   }
 
@@ -183,11 +218,15 @@ class FakeAudioContext {
   }
 
   createConvolver() {
-    return new FakeAudioNode('convolver', this);
+    const node = new FakeConvolver(this);
+    this.convolvers.push(node);
+    return node;
   }
 
   createDelay() {
-    return new FakeAudioNode('delay', this);
+    const node = new FakeAudioNode('delay', this);
+    this.delays.push(node);
+    return node;
   }
 
   createWaveShaper() {
@@ -229,6 +268,21 @@ class FakeAudioContext {
   createChannelMerger() {
     return new FakeAudioNode('merger', this);
   }
+}
+
+// What of the effect is at work in a context, for each of its players: how
+// many connections feed the reverb, the saturation and the echo, and whether
+// the reverb holds its impulse response. (The echo's own feedback is a second
+// connection.) A branch no connection feeds costs a browser nothing.
+function branchesAtWork(context) {
+  const connections = [...context.filters, ...context.gains].flatMap((node) => node.connections);
+  const feeding = (node) => connections.filter(({ target }) => target === node).length;
+  return context.sources.map((source, index) => ({
+    reverb: feeding(context.convolvers[index]),
+    impulse: context.convolvers[index].buffer !== null,
+    saturation: feeding(context.waveShapers[index]),
+    echo: feeding(context.delays[index])
+  }));
 }
 
 async function createContentHarness(options = {}) {
@@ -449,8 +503,9 @@ async function createContentHarness(options = {}) {
     turnOff,
     warnings,
     getContext: () => FakeAudioContext.instances[0],
+    letTimePass,
     window
   };
 }
 
-module.exports = { FakeAudioContext, FakeAudioNode, createContentHarness, releasedAs };
+module.exports = { FakeAudioContext, FakeAudioNode, branchesAtWork, createContentHarness, releasedAs };

@@ -80,11 +80,12 @@ const SETTLE_MS = 400;
 const HOLD_MS = 600;
 // How long the engines' reverb rings (REVERB_DURATION in youtube-main.js
 // and spotify-main.js). Its convolver comes before the pan and keeps
-// hearing the song while the effect is off, so for 2 seconds after a
-// change of pitch, or after the effect turns back on, its tail still
-// carries the tones played before: the sound of any reverb, not a tone
-// the effect should have lost. A tone the stretch after such a change
-// shouldn't have is checked once the tail is over (ringingTones).
+// hearing the song for 10 seconds after the effect is turned off, longer
+// than these checks leave it off, so for 2 seconds after a change of
+// pitch, or after the effect turns back on, its tail still carries the
+// tones played before: the sound of any reverb, not a tone the effect
+// should have lost. A tone the stretch after such a change shouldn't have
+// is checked once the tail is over (ringingTones).
 const REVERB_TAIL_MS = 2000;
 const EXCERPT_BEFORE_MS = 50;
 const EXCERPT_AFTER_MS = 400;
@@ -1239,6 +1240,7 @@ function defineRegression(browser) {
     // engine it was put back into, each on its own (controlVerdict in
     // history.js).
     const runCheck = {
+      'the reverb as heard': (id, site) => steadyCheck(site, `${id}-${site}`),
       transitions: (id, site, copy, { changes }) => transitionsCheck(site, `${id}-${site}`, { only: changes }),
       "Spotify's speed resets": (id) => spotifyResetsCheck(`${id}-spotify`),
       'a speed request during a waiting change': (id) => spotifyResetsCheck(`${id}-spotify`),

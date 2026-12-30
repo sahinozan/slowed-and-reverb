@@ -109,6 +109,9 @@
   // Firefox also goes silent for about 165 ms, then clicks, when a player is
   // first routed into the graph.
   const CAPTURE_SILENCE_SECONDS = FIREFOX ? 0.25 : 0;
+  // How long the reverb and the saturation stay in the graph after their last
+  // use (useBranches).
+  const BRANCH_KEPT_MS = 10000;
 
   // The path each setting is scheduled to take, as the points it reaches:
   // in a straight line from the point before (ramp), or by jumping. Firefox
@@ -369,10 +372,59 @@
     return merger;
   }
 
+  // Reverb and saturation are most of the work of the whole graph, and a
+  // browser does it also when the gain after them is 0. So the equalizer
+  // leads to them only while the settings in `wanted` use them, and only then
+  // does the reverb hold its impulse response, which takes about 20 MB. (The
+  // echo costs next to nothing and always listens.)
+  //
+  // One that was out of the graph starts empty: the reverb's tail builds up
+  // over its first moments, as at the start of a song. So both stay for a
+  // while after their last use. A slider moved to 0 and back, or the effect
+  // turned off and on to compare, then sounds as if they had never left, and
+  // the reverb, which takes the page a few milliseconds to build, isn't
+  // built over and over.
+  function useBranches(pipeline, wanted) {
+    window.clearTimeout(pipeline.branchTimer);
+    const unused = [];
+    for (const [setting, branch] of Object.entries(pipeline.branches)) {
+      if (wanted[setting] > 0) startBranch(branch);
+      else if (branch.fed) unused.push(branch);
+    }
+    if (unused.length === 0) return;
+
+    // By then their gain, or the whole effect's, has long reached 0. Asked of
+    // the audio clock, because a context that was suspended meanwhile has yet
+    // to play that fade. One that is suspended still plays nothing to cut off.
+    const { context } = pipeline;
+    const silentFrom = context.currentTime + 1;
+    const letGo = () => {
+      if (context.state === 'running' && context.currentTime < silentFrom) {
+        pipeline.branchTimer = window.setTimeout(letGo, BRANCH_KEPT_MS);
+      } else {
+        unused.forEach(stopBranch);
+      }
+    };
+    pipeline.branchTimer = window.setTimeout(letGo, BRANCH_KEPT_MS);
+  }
+
+  function startBranch(branch) {
+    if (branch.fed) return;
+    branch.fed = true;
+    branch.start();
+  }
+
+  function stopBranch(branch) {
+    if (!branch.fed) return;
+    branch.fed = false;
+    branch.stop();
+  }
+
   // Crossfades between the unchanged path and the effect. While the output
   // has to stay silent (a player change on its way, or a player just routed
   // in), both fade out, and the crossfade happens when the silence ends.
   function setPipelineEnabled(pipeline, active) {
+    if (!active) useBranches(pipeline, NEUTRAL_SETTINGS);
     const { context } = pipeline;
     const now = context.currentTime;
     const silentUntil = pipeline.pendingPlayback ? Infinity : pipeline.quietUntil;
@@ -543,9 +595,6 @@
       const eqMid = createFilter(context, 'peaking', 1000, 1);
       const eqHigh = createFilter(context, 'highshelf', 4000);
       const convolver = context.createConvolver();
-      impulseResponse ??= createImpulseResponse(context);
-      convolver.buffer = impulseResponse;
-
       const delay = context.createDelay(1);
       delay.delayTime.value = 0.35;
       const saturator = context.createWaveShaper();
@@ -570,11 +619,11 @@
       eqLow.connect(eqMid);
       eqMid.connect(eqHigh);
       eqHigh.connect(dry).connect(mixed);
-      eqHigh.connect(convolver).connect(wet).connect(mixed);
+      convolver.connect(wet).connect(mixed);
       eqHigh.connect(delay);
       delay.connect(createGain(context, 0.35)).connect(delay);
       delay.connect(echo).connect(mixed);
-      eqHigh.connect(saturator).connect(saturation).connect(mixed);
+      saturator.connect(saturation).connect(mixed);
       connectLimiter(context, connectStereoWidth(context, mixed, width).connect(pan))
         .connect(processed)
         .connect(context.destination);
@@ -593,6 +642,32 @@
         pan,
         bypass,
         processed,
+        // Out of the graph until they are first used (useBranches).
+        branches: {
+          reverb: {
+            fed: false,
+            start() {
+              // Each player has a context of its own. One made after the sound
+              // output changed can run at another sample rate, and a convolver
+              // refuses an impulse response made for a different one.
+              if (impulseResponse?.sampleRate !== context.sampleRate) {
+                impulseResponse = createImpulseResponse(context);
+              }
+              convolver.buffer = impulseResponse;
+              eqHigh.connect(convolver);
+            },
+            stop() {
+              eqHigh.disconnect(convolver);
+              convolver.buffer = null;
+            }
+          },
+          saturation: {
+            fed: false,
+            start: () => eqHigh.connect(saturator),
+            stop: () => eqHigh.disconnect(saturator)
+          }
+        },
+        branchTimer: null,
         // Silent until then: the player's click from a change, or Firefox's
         // gap when a player is first routed in, has passed by this time.
         quietUntil: context.currentTime + CAPTURE_SILENCE_SECONDS,
@@ -632,6 +707,9 @@
       return;
     }
 
+    // First, because building the reverb can take longer than the changes
+    // below are scheduled ahead.
+    if (active) useBranches(activePipeline, settings);
     changePlayback(media, activePipeline, active, speed, keepPitch);
     if (!active) return;
     resumePipeline(activePipeline);
