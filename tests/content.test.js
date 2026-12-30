@@ -732,6 +732,8 @@ describe('content script audio processing', () => {
       harness.media.playbackRate = 1.5;
       const changes = holdPlayerChanges(harness.window);
       await harness.dispatch(EFFECT_ON, { advance: 0 });
+      // Another change takes the place of the one that waits.
+      await harness.dispatch({ ...EFFECT_ON, settings: { ...PITCH_FOLLOWS, speed: 0.8 } }, { advance: 0 });
       assert.equal(changes.waiting, 1);
       await turnOff(harness);
       changes.end();
@@ -739,6 +741,59 @@ describe('content script audio processing', () => {
       assert.deepEqual(playback(harness.media), YOUTUBES_OWN);
       FakeAudioContext.advance(1);
       assert.deepEqual(outputLevels(harness), [1, 0]);
+    });
+  }
+
+  // A slider dragged as the effect is first turned on sends a change every few
+  // milliseconds. They all wait for the one fade-out: a new wait for each
+  // would keep the song silent until the slider stops.
+  for (const [browser, options, soundBack] of [
+    ['Chromium', {}, 0.145],
+    ['Firefox', { userAgent: FIREFOX_AGENT }, 0.275]
+  ]) {
+    test(`keeps to the first change's wait in ${browser} while more changes follow it at the first turn-on`, async (t) => {
+      const harness = await createContentHarness(options);
+      t.after(() => close(harness));
+      harness.media.playbackRate = 1.5;
+      const processed = () => outputGains(harness.context)[1].gain;
+
+      // Each wait ends on the test's own clock, 40 ms after it began.
+      let now = 0;
+      const waits = [];
+      const setTimeout = harness.window.setTimeout.bind(harness.window);
+      harness.window.setTimeout = (callback, delay, ...rest) =>
+        delay === 40 ? waits.push({ callback, due: now + delay }) : setTimeout(callback, delay, ...rest);
+      function goTo(ms) {
+        while (waits[0]?.due <= ms) {
+          const { callback, due } = waits.shift();
+          harness.context.currentTime = due / 1000;
+          callback();
+        }
+        now = ms;
+        if (harness.context) harness.context.currentTime = ms / 1000;
+      }
+
+      // A change every 15 ms, for longer than the silence lasts.
+      const speedAt = (ms) => 0.6 + ms / 1000;
+      const LAST = 390;
+      for (let ms = 0; ms <= LAST; ms += 15) {
+        goTo(ms);
+        // The first one's wait ends at 40 ms, with what was asked for last.
+        const expected = ms < 40 ? YOUTUBES_OWN : { playbackRate: speedAt(ms - 15), preservesPitch: false };
+        assert.deepEqual(playback(harness.media), expected);
+        await harness.dispatch(
+          { ...EFFECT_ON, settings: { ...PITCH_FOLLOWS, speed: speedAt(ms), eqLow: ms / 100 } },
+          { advance: 0 }
+        );
+        // Each change starts the rest of the fade-in anew, so not quite 1.
+        if (ms / 1000 >= soundBack + 0.045) assert.ok(processed().value > 0.9, `silent at ${ms} ms`);
+      }
+
+      assert.equal(processed().valueAt(soundBack - 0.025), 0);
+      goTo(1000);
+      assert.equal(harness.media.playbackRate, speedAt(LAST));
+      assert.equal(processed().value, 1);
+      assert.equal(harness.context.filters[0].gain.value, LAST / 100);
     });
   }
 

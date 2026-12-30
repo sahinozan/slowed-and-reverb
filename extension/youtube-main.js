@@ -506,6 +506,7 @@
   // Sets the crossfade and the player's speed and pitch mode. A change that
   // makes the player click waits until the output has faded out.
   function changePlayback(media, pipeline, enabled, speed, keepPitch) {
+    const waiting = pipeline.pendingPlayback;
     cancelPendingPlayback(pipeline);
 
     if (!playbackClicks(media, speed, keepPitch)) {
@@ -516,8 +517,6 @@
 
     const speedBefore = media.playbackRate;
     const change = () => {
-      if (pipeline.pendingPlayback !== change) return;
-      pipeline.pendingPlayback = null;
       // A change to the effect is made only while the effect is on and the
       // extension is there. Turning either off replaces a waiting change
       // with the one that puts the player back, except for a player the
@@ -545,10 +544,21 @@
       }
       setPlayback(media, speed, keepPitch);
     };
-    // While a change is waiting, the output stays silent.
-    pipeline.pendingPlayback = change;
+    // While a change is waiting, the output stays silent. One that takes the
+    // place of another keeps its fade and its time.
+    if (waiting) {
+      waiting.change = change;
+      pipeline.pendingPlayback = waiting;
+      return;
+    }
+    const next = { change };
+    pipeline.pendingPlayback = next;
     setPipelineEnabled(pipeline, enabled);
-    window.setTimeout(change, PLAYER_CHANGE_DELAY_MS);
+    window.setTimeout(() => {
+      if (pipeline.pendingPlayback !== next) return;
+      pipeline.pendingPlayback = null;
+      next.change();
+    }, PLAYER_CHANGE_DELAY_MS);
   }
 
   function connectPipeline(media, pipeline) {
