@@ -19,8 +19,8 @@ and results", and in this README's longer form at `c61a674`.
 
 ```sh
 npx playwright install --no-shell chromium   # once, as for npm run test:e2e
-npm run test:audio:chromium                  # the suite in Playwright's Chromium, about 5 minutes
-npm run test:audio:firefox                   # the suite in the installed Firefox, about 5.5 minutes
+npm run test:audio:chromium                  # the suite in Playwright's Chromium, about 4 minutes
+npm run test:audio:firefox                   # the suite in the installed Firefox, about 3 minutes
 npm run test:audio-trial:chromium            # the trial in Chromium, about 1 minute
 npm run test:audio-trial:firefox             # the trial in Firefox, about 45 seconds
 ```
@@ -118,8 +118,11 @@ extension off, removing and updating it.
 
 Each historical defect in `history.js` is put back into a copy, and the
 check that should hear it has to fail as listed, in every engine it was put
-back into. A new audible defect gets an entry there. One this song can't set
-off gets a silent test of its own with a control: the limiter turning loud
+back into. A new audible defect gets an entry there. An entry for the
+changes while the song plays names the ones that set its defect off
+(`changes`), and its check makes only those, from the same settings as in
+the whole check, which takes 27 seconds. A defect this song can't set off
+gets a silent test of its own with a control: the limiter turning loud
 treble down in Firefox is checked by `e2e/ui/limiter.spec.js`, which renders
 the limiter offline in both browsers, and so is the limiter turning a loud
 song down at every kick drum when Bass was turned up.

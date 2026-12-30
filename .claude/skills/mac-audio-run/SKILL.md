@@ -28,7 +28,7 @@ check is in `e2e/audio-capture/README.md`. These are the steps.
 AUDIO_REGRESSION_MUTE=1 npm run test:audio:chromium
 ```
 
-About 5 minutes. Muted, it records the same samples and plays nothing, so
+About 4 minutes. Muted, it records the same samples and plays nothing, so
 it needs no question first. Never run it without `AUDIO_REGRESSION_MUTE=1`
 unless the owner asked for the sound.
 
@@ -58,7 +58,7 @@ system_profiler SPBluetoothDataType  # "State: Off" when Bluetooth is off
 ```
 
 2. Ask the owner, with the question tool, whether to start now. Say that
-   the run takes about 5.5 minutes, name the output, and say whether the
+   the run takes about 3 minutes, name the output, and say whether the
    tone will be heard. If the output isn't the muted speakers with
    Bluetooth off, ask the owner to set that first. The owner may choose
    another output instead; the run then plays the tone aloud through it. An
