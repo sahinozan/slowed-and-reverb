@@ -189,12 +189,17 @@ function withoutToolVersions({ devDependencies, ...rest }) {
 
 // The part of the package files a suite's result can depend on: all of it
 // but the versions of the other tools and the packages only those install.
-// It throws on files it can't read whole.
+// It throws on files it can't read whole, or with a package from anywhere
+// but the npm registry.
 function partThatCounts({ manifest, lockfile }) {
   if (lockfile.lockfileVersion !== 3) throw new Error(`package-lock.json has lockfileVersion ${lockfile.lockfileVersion}, not 3`);
   const { packages, ...about } = lockfile;
   const { '': root, ...installed } = packages;
   const entries = Object.entries(installed);
+  // What such a package brings can be out of sight here: npm lists the
+  // commands of a linked folder under the folder, not under node_modules.
+  const [elsewhere] = entries.find(([, { link, resolved }]) => link || !resolved?.startsWith('https://registry.npmjs.org/')) ?? [];
+  if (elsewhere !== undefined) throw new Error(`${elsewhere} isn't from the npm registry`);
   return {
     manifest: withoutToolVersions(manifest),
     lockfile: { ...about, root: withoutToolVersions(root) },

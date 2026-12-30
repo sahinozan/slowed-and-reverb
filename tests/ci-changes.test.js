@@ -204,6 +204,8 @@ describe('a change to package.json or package-lock.json', () => {
     change(to);
     return !isDeepStrictEqual(partThatCounts(from), partThatCounts(to));
   }
+  // A package new to the lockfile, as npm writes one from its registry.
+  const added = (entry) => ({ version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz', integrity: 'sha512-new', dev: true, ...entry });
   // The same edit in package.json and in the lockfile's copy of it.
   const both = (edit) => (files) => [files.manifest, files.lockfile.packages['']].forEach(edit);
 
@@ -215,7 +217,7 @@ describe('a change to package.json or package-lock.json', () => {
       both((entry) => (entry.devDependencies.eslint = '99.0.0'))(files);
       const { packages } = files.lockfile;
       Object.assign(packages[`${TOP}eslint`], { version: '99.0.0', integrity: 'sha512-new', dependencies: { 'brand-new': '1.0.0' } });
-      packages[`${TOP}brand-new`] = { version: '1.0.0', integrity: 'sha512-new', dev: true };
+      packages[`${TOP}brand-new`] = added();
     };
     assert.equal(reaches(update), false);
     // A security update of a package only a tool uses changes the lockfile alone.
@@ -245,20 +247,19 @@ describe('a change to package.json or package-lock.json', () => {
   test('a package that moves to where they find it does', () => {
     // ws loads bufferutil when it is installed, though nothing installs it
     // for ws. A tool's own copy is out of its sight; one further up isn't.
-    const bufferutil = { version: '4.0.9', integrity: 'sha512-new', dev: true };
-    const nested = ({ lockfile }) => (lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`] = bufferutil);
+    const nested = ({ lockfile }) => (lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`] = added());
     assert.equal(base.lockfile.packages[`${TOP}bufferutil`], undefined);
     assert.equal(reaches(nested), false);
     const hoisted = ({ lockfile }) => {
       delete lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`];
-      lockfile.packages[`${TOP}bufferutil`] = bufferutil;
+      lockfile.packages[`${TOP}bufferutil`] = added();
     };
     assert.equal(reaches(hoisted, nested), true);
   });
 
   test("a second copy of a package they load does, but a tool's own doesn't", () => {
     const copy = (owner, name) => ({ lockfile }) => {
-      lockfile.packages[`${TOP}${owner}/node_modules/${name}`] = { version: '1.0.0', integrity: 'sha512-new', dev: true };
+      lockfile.packages[`${TOP}${owner}/node_modules/${name}`] = added();
     };
     assert.equal(reaches(copy('puppeteer-core', 'ws')), true);
     assert.equal(reaches(copy('playwright', 'playwright-core')), true);
@@ -268,7 +269,7 @@ describe('a change to package.json or package-lock.json', () => {
   });
 
   test('a tool that can break the install, or replace a command they run, does', () => {
-    const tool = (entry, key = 'brand-new') => ({ lockfile }) => (lockfile.packages[TOP + key] = { version: '1.0.0', dev: true, ...entry });
+    const tool = (entry, key = 'brand-new') => ({ lockfile }) => (lockfile.packages[TOP + key] = added(entry));
     assert.equal(reaches(tool({})), false);
     for (const entry of [{ os: ['darwin'] }, { cpu: ['arm64'] }, { libc: ['musl'] }, { hasInstallScript: true }]) {
       for (const key of ['brand-new', 'web-ext/node_modules/brand-new']) assert.equal(reaches(tool(entry, key)), true, `${key} ${JSON.stringify(entry)}`);
@@ -312,6 +313,34 @@ describe('a change to package.json or package-lock.json', () => {
     for (const other of [null, [], {}, '', 7]) {
       assert.throws(() => partThatCounts({ manifest: other, lockfile }), JSON.stringify(other));
       assert.throws(() => partThatCounts({ manifest, lockfile: other }), JSON.stringify(other));
+    }
+  });
+
+  test("packages that aren't from the npm registry aren't compared", () => {
+    const from = (change) => {
+      const files = structuredClone(base);
+      change(files);
+      return partThatCounts(files);
+    };
+    // A tool linked to a folder that brings a node of its own. npm lists the
+    // folder's commands under the folder, not under node_modules.
+    const linked = (files) => {
+      both((entry) => (entry.devDependencies['adm-zip'] = 'file:tests/helpers/adm-zip'))(files);
+      files.lockfile.packages[`${TOP}adm-zip`] = { resolved: 'tests/helpers/adm-zip', link: true };
+      files.lockfile.packages['tests/helpers/adm-zip'] = { version: '1.0.0', dev: true, bin: { node: 'node.js' } };
+    };
+    assert.throws(() => from(linked), /adm-zip isn't from the npm registry/);
+    const tool = (entry) => ({ lockfile }) => (lockfile.packages[`${TOP}brand-new`] = added(entry));
+    assert.doesNotThrow(() => from(tool()));
+    for (const entry of [
+      { link: true },
+      { resolved: 'git+ssh://git@github.com/a/a.git#0123456789abcdef0123456789abcdef01234567' },
+      { resolved: 'file:tests/a-1.0.0.tgz' },
+      { resolved: 'https://example.com/a-1.0.0.tgz' },
+      { resolved: 'https://registry.npmjs.org.example.com/a/-/a-1.0.0.tgz' },
+      { resolved: undefined }
+    ]) {
+      assert.throws(() => from(tool(entry)), /brand-new isn't from the npm registry/, JSON.stringify(entry));
     }
   });
 

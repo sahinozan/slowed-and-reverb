@@ -21,7 +21,7 @@ Take one at a time: each merge changes `main` under the others.
    CI decides. The command sees only paths. CI also compares the lockfiles,
    and skips the browser tests and the audio suites for an update that
    doesn't reach what they load: `@playwright/test`, `puppeteer-core` and
-   what those install.
+   what those install. When it can't tell, they run.
 3. **Bring it up to date with `main`.** If it is behind, comment
    `@dependabot rebase` on it and wait for the new commit. The runs count
    only on the final commit.
