@@ -108,6 +108,7 @@ describe('Playwright configurations', () => {
     "site.spec.js › the demo's audio rests a minute after the song stops, and plays on from there @playback",
     "site.spec.js › the demo's audio starts again after the sound output failed @playback",
     'site.spec.js › the page asks for frames only while the song plays, and the reels go on from where they stopped @playback',
+    "site.spec.js › the play button keeps the keyboard's focus while the song starts @playback",
     'site.spec.js › the reels stand still for a visitor who prefers reduced motion @playback'
   ];
   const named = (tests, project) => tests

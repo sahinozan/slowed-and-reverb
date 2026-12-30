@@ -684,6 +684,48 @@ test(`the demo's audio starts again after the sound output failed ${PLAYBACK}`, 
   await expect(page.locator('#play-error')).toHaveText('');
 });
 
+// Space plays and pauses, also when the audio has to wake first.
+test(`the play button keeps the keyboard's focus while the song starts ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  await page.clock.install();
+  await page.addInitScript(recordPlayback);
+  const play = page.locator('#play');
+  const expectPlaying = async (playing) => {
+    await expect(play).toHaveAttribute('aria-pressed', String(playing));
+    await expect(play).toBeEnabled();
+  };
+  for (const path of ['/', '/guide']) {
+    await gotoAndIcon(page, `${siteUrl}${path}`);
+    await expect(popupFrame(page).locator('body')).not.toHaveClass(/booting/);
+    await play.focus();
+    await page.keyboard.press('Space');
+    await expectPlaying(true);
+    await page.keyboard.press('Space');
+    await expectPlaying(false);
+    await expect.poll(async () => {
+      await page.clock.fastForward('01:00');
+      return page.evaluate(() => window.__playback.contexts[0].state);
+    }).toBe('suspended');
+
+    // A press while the song still starts changes nothing.
+    await page.evaluate(() => {
+      const [song] = window.__playback.played;
+      const held = new Promise((resolve) => { window.__started = resolve; });
+      song.play = () => {
+        delete song.play;
+        return song.play().then(() => held);
+      };
+    });
+    await page.keyboard.press('Space');
+    await expect(play).toHaveAttribute('aria-pressed', 'true');
+    await expect(play).toBeDisabled();
+    await page.keyboard.press('Space');
+    await page.evaluate(() => window.__started());
+    await expectPlaying(true);
+    await page.keyboard.press('Space');
+    await expectPlaying(false);
+  }
+});
+
 test("the popup's theme colors the page and the next page", async ({ page, siteUrl }) => {
   await page.setViewportSize(VIEWPORTS.desktop);
   await openHome(page, siteUrl, { icon: true });

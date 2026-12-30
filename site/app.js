@@ -73,13 +73,14 @@
 
   SRDemo.subscribe((state) => {
     play.setAttribute('aria-pressed', String(state.playing));
-    play.disabled = state.loading;
+    // Not `disabled`: that would take the keyboard's focus off the button.
+    play.setAttribute('aria-disabled', String(state.loading));
     play.setAttribute('aria-label', state.playing ? 'Pause the demo song' : 'Play the demo song');
     playError.textContent = PLAY_ERRORS[state.error] || '';
     playError.hidden = !state.error;
     if (state.playing) turnReels();
   });
-  play.addEventListener('click', () => SRDemo.toggle());
+  play.addEventListener('click', () => { if (!SRDemo.state.loading) SRDemo.toggle(); });
 
   show({ speed: 0.8 }, true);
 }());
