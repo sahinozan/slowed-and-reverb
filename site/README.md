@@ -73,8 +73,11 @@ element does that with the MP3 itself. Chromium's waits for the whole file, so
 there the script hands it the MP3 in pieces, and then the whole song again and
 again, so it never jumps back to the start. Any other browser, Safari too,
 downloads the whole song first and loops it as WAV, because an `<audio>`
-element doesn't promise to loop an MP3 without a gap. With another song, two
-numbers in the script change too; `tests/site.test.js` checks them.
+element doesn't promise to loop an MP3 without a gap.
+
+A new song needs a new file name, because browsers keep the old file for a week
+(`_headers`). Two numbers in the script change with it, and
+`tests/site.test.js` checks them.
 
 ## Font
 

@@ -106,6 +106,8 @@ window.SRDemo = (function () {
           pieces.push(read.value);
           await append(read.value);
         }
+        // A block page, for example, also answers with success.
+        if (!buffer.buffered.length || buffer.buffered.end(0) < LOOP_SECONDS) throw new Error('Demo loop: not the song');
         const song = await new Blob(pieces).arrayBuffer();
         for (let start = LOOP_SECONDS; ; start += LOOP_SECONDS) {
           place(start);
@@ -375,9 +377,6 @@ window.SRDemo = (function () {
   function buildPipeline() {
     context = new AudioContext();
     media = new Audio();
-    // While it's set to loop, Firefox doesn't tell the page when the song runs
-    // dry, so there it's set once all of the song has arrived.
-    media.loop = !LIMITER_IN_FIREFOX;
     media.addEventListener('suspend', () => { media.loop = true; });
     for (const type of ['play', 'pause', 'waiting', 'playing']) media.addEventListener(type, emit);
     // The song can't be had, or stopped arriving. The next press asks for it again.
@@ -480,7 +479,12 @@ window.SRDemo = (function () {
     try {
       const url = media && !media.error ? null : await songUrl();
       if (!pipeline) buildPipeline();
-      if (url) media.src = url;
+      if (url) {
+        // While it's set to loop, Firefox doesn't tell the page when the song
+        // runs dry, so there it's set once the download is over.
+        media.loop = !LIMITER_IN_FIREFOX;
+        media.src = url;
+      }
       await context.resume();
       applyNow();
       await media.play();

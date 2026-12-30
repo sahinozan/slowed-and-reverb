@@ -552,8 +552,14 @@ test(`the demo can be started again after its download broke off ${PLAYBACK}`, a
   // Chromium's console error doesn't name the file.
   expect(guard.take().filter((problem) => !/start-again-loop\.mp3|ERR_CONTENT_LENGTH_MISMATCH/.test(problem))).toEqual([]);
 
+  // The second try stalls: it has to show that too.
+  const again = hold(SONG, { after: 60_000 });
   await expectDemoPlays(page, { name: 'demo-playback-again.json' });
   await expect(page.locator('#play-error')).toBeHidden();
+  await expect(page.locator('#play'), 'the play button shows waiting').toBeDisabled();
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+  again.release();
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
 });
 
 // Jumps to just before the song's end, twice: it must go on past it, also
@@ -915,6 +921,28 @@ test.describe('site controls', () => {
     ]);
     expect(steps('start the <audio> element').filter(({ outcome }) => outcome !== 'rejected')).toEqual([]);
     expect(failure.playback.demo).toMatchObject({ loading: false, playing: false, error: 'failed' });
+  });
+
+  // A network's sign-in or block page, for example, answers with success.
+  test("notices when something else arrives in the song's place", async ({ page, siteUrl, guard, browserName }) => {
+    let answer;
+    await page.route(`**${SONG}`, (route) => route.fulfill(answer));
+    await openHome(page, siteUrl);
+    const song = fs.readFileSync(path.join(__dirname, '..', '..', 'site', SONG));
+    const answers = {
+      'a page': { contentType: 'text/html', body: '<!doctype html><p>Blocked</p>'.repeat(200) },
+      nothing: { contentType: 'audio/mpeg', headers: { 'content-length': '0' }, body: '' }
+    };
+    // Firefox plays the part there is.
+    if (browserName !== 'firefox') answers['a part of it'] = { contentType: 'audio/mpeg', body: song.subarray(0, 60_000) };
+    for (const [name, given] of Object.entries(answers)) {
+      answer = given;
+      await page.locator('#play').click();
+      await expect(page.locator('#play-error'), name).toHaveText("The demo song couldn't play in this browser.");
+      await expect(page.locator('#play'), name).toBeEnabled();
+      await expect(page.locator('#play'), name).toHaveAttribute('aria-pressed', 'false');
+    }
+    expect(guard.take()).toEqual([]);
   });
 
   // A song that never arrives leaves the play button waiting, as a missing
