@@ -410,6 +410,11 @@
   // setter, which Spotify's requests don't reach.
   const nativePlaybackRate = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
   const pageRates = new WeakMap();
+  // The pitch correction Spotify's player had before the effect changed it,
+  // for each player the effect has changed and not given back yet. Any other
+  // player is left alone: a podcast at 1.5x needs its own pitch correction,
+  // or its voices are raised.
+  const ownPitchModes = new WeakMap();
 
   function setNativeRate(media, rate) {
     if (nativePlaybackRate?.set) nativePlaybackRate.set.call(media, rate);
@@ -426,6 +431,15 @@
 
   function effectSpeedFor(media) {
     return enabled && startedMedia.has(media) ? settings.speed : null;
+  }
+
+  // The pitch correction for a player the effect no longer changes: its own,
+  // or none while it can't be heard, at normal speed or held still. Chromium
+  // clicks at a change of it even there, so putting it back would take a
+  // silent gap each time the effect is turned off, and another when it is
+  // turned on again. It is put back once Spotify asks for another speed.
+  function pitchModeWithoutEffect(media, speed) {
+    return speed === 0 || speed === 1 ? NEUTRAL_SETTINGS.keepPitch : ownPitchModes.get(media);
   }
 
   function keepSpotifyRates(media) {
@@ -490,6 +504,8 @@
       media.mozPreservesPitch = keepPitch;
       media.webkitPreservesPitch = keepPitch;
     } catch {}
+    // With its own speed and pitch correction back, it is Spotify's alone.
+    if (effectSpeedFor(media) === null && keepPitch === ownPitchModes.get(media)) ownPitchModes.delete(media);
   }
 
   // Drops a player change still waiting for the output to fade out. Any
@@ -614,15 +630,18 @@
 
   function applySettings(media) {
     const existingPipeline = pipelines.get(media);
-    const started = startedMedia.has(media);
-
     // Restored state arrives during page startup. Firefox must finish Spotify's
     // encrypted-media initialization before this extension touches the element.
-    if (!started && !existingPipeline) return;
+    const active = enabled && startedMedia.has(media);
+    if (!ownPitchModes.has(media)) {
+      if (!active) return;
+      // What the player gets back when the effect is turned off.
+      ownPitchModes.set(media, media.preservesPitch);
+      pageRates.set(media, media.playbackRate);
+    }
 
-    const active = enabled && started;
-    const keepPitch = active ? settings.keepPitch : NEUTRAL_SETTINGS.keepPitch;
     const speed = playbackRateFor(media, active ? settings.speed : null);
+    const keepPitch = active ? settings.keepPitch : pitchModeWithoutEffect(media, speed);
 
     // The graph comes first, so a change of speed can wait for its output to
     // fade out. Without a graph only the speed can change.

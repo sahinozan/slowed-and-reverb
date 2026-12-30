@@ -636,6 +636,127 @@ describe('Spotify main-world audio engine', () => {
     harness.dom.window.close();
   });
 
+  // A podcast at a faster speed needs its pitch correction, or its voices are
+  // raised (issue #235). An effect that was never on has nothing to undo.
+  test('leaves a player alone until the effect is first on', async () => {
+    const harness = setup();
+    const { media, window } = harness;
+    media.playbackRate = 1.5;
+    harness.apply(false);
+    for (const type of ['loadedmetadata', 'play', 'playing']) media.dispatchEvent(new window.Event(type));
+    harness.apply(false, { ...SETTINGS, speed: 0.8 });
+    await settle();
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+
+    // Loading the next song sets the speed back in the browser itself, so it
+    // doesn't pass through the setter the engine puts on the player.
+    const { set } = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate');
+    set.call(media, 1);
+    await settle();
+    assert.equal(media.playbackRate, 1);
+    assert.equal(media.preservesPitch, true);
+    for (const name of ['mozPreservesPitch', 'webkitPreservesPitch']) assert.equal(media[name], undefined);
+    assert.equal(FakeAudioContext.instances.length, 0);
+
+    // That speed is also the one the player gets back.
+    harness.apply(true);
+    harness.apply(false);
+    await settle();
+    assert.equal(media.playbackRate, 1);
+
+    harness.dom.window.close();
+  });
+
+  test('gives a podcast its speed and pitch correction back when the effect is turned off', async () => {
+    for (const userAgent of [undefined, FIREFOX_USER_AGENT]) {
+      const harness = setup({ userAgent });
+      const { media } = harness;
+      media.playbackRate = 1.5;
+      media.dispatchEvent(new harness.window.Event('playing'));
+      harness.apply(true, { ...SETTINGS, keepPitch: false });
+      await settle();
+      assert.equal(media.playbackRate, SETTINGS.speed);
+      assert.equal(media.preservesPitch, false);
+      // Spotify sets the speed again every few seconds.
+      media.playbackRate = 1.5;
+      await settle();
+      assert.equal(media.playbackRate, SETTINGS.speed);
+
+      const context = FakeAudioContext.instances[0];
+      const [unchanged] = outputGains(context);
+      const off = context.currentTime;
+      harness.apply(false);
+      await settle();
+      assert.equal(media.playbackRate, 1.5);
+      assert.equal(media.preservesPitch, true);
+      assert.equal(unchanged.gain.valueAt(off + 0.07), 0);
+      assert.equal(unchanged.gain.valueAt(off + 0.2), 1);
+
+      // It is Spotify's alone again: another speed changes nothing else.
+      const later = context.currentTime;
+      media.playbackRate = 1.2;
+      await settle();
+      assert.equal(media.playbackRate, 1.2);
+      assert.equal(media.preservesPitch, true);
+      for (const time of [0.03, 0.07, 0.2]) assert.equal(unchanged.gain.valueAt(later + time), 1);
+
+      harness.dom.window.close();
+    }
+  });
+
+  // At normal speed pitch correction can't be heard, but in Chromium changing
+  // it takes a silent gap. So only the first use has one, and a player that
+  // goes on to a podcast gets its pitch correction back with the speed.
+  test('is silent at the first use in Chromium, not at the next, and corrects the pitch of a podcast after a song', async () => {
+    const harness = setup();
+    const { media } = harness;
+    const follows = { ...SETTINGS, keepPitch: false };
+    media.dispatchEvent(new harness.window.Event('playing'));
+    harness.apply(true, follows);
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const [unchanged, processed] = outputGains(context);
+    assert.equal(processed.gain.valueAt(0.07), 0);
+    assert.equal(processed.gain.valueAt(0.15), 1);
+
+    // Off and on again: the two only cross over.
+    for (const enabled of [false, true, false]) {
+      const start = context.currentTime;
+      harness.apply(enabled, follows);
+      await settle();
+      assert.equal(media.playbackRate, enabled ? SETTINGS.speed : 1);
+      for (const time of [0.03, 0.07, 0.2]) {
+        assert.ok(Math.abs(unchanged.gain.valueAt(start + time) + processed.gain.valueAt(start + time) - 1) < 1e-9);
+      }
+    }
+
+    media.playbackRate = 1.5;
+    await settle();
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+    assert.equal(unchanged.gain.value, 1);
+
+    harness.dom.window.close();
+  });
+
+  test('gives back a podcast that only got the effect speed because its sound could not be captured', async () => {
+    const harness = setup({ mediaSourceError: new Error('protected output unavailable') });
+    const { media } = harness;
+    media.playbackRate = 1.5;
+    media.dispatchEvent(new harness.window.Event('playing'));
+    harness.apply(true, { ...SETTINGS, keepPitch: false });
+    assert.equal(media.playbackRate, SETTINGS.speed);
+    assert.equal(media.preservesPitch, false);
+
+    harness.apply(false);
+    await settle();
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+
+    harness.dom.window.close();
+  });
+
   test('keeps Spotify speed available when its Web Audio source fails', () => {
     const error = new Error('protected output unavailable');
     const harness = setup({ mediaSourceError: error });
