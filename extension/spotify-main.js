@@ -517,6 +517,7 @@
   // Sets the crossfade and the player's speed and pitch mode. A change that
   // makes the player click waits until the output has faded out.
   function changePlayback(media, pipeline, active, speed, keepPitch) {
+    const waiting = pipeline.pendingPlayback;
     cancelPendingPlayback(pipeline);
 
     if (!playbackClicks(media, speed, keepPitch)) {
@@ -526,8 +527,6 @@
     }
 
     const change = () => {
-      if (pipeline.pendingPlayback !== change) return;
-      pipeline.pendingPlayback = null;
       // Timed from the change itself, in case this ran late, and scheduled
       // first, since changing the player can run this file's code again.
       pipeline.quietUntil = Math.max(
@@ -537,10 +536,21 @@
       setPipelineEnabled(pipeline, active);
       setPlayback(media, speed, keepPitch);
     };
-    // While a change is waiting, the output stays silent.
-    pipeline.pendingPlayback = change;
+    // While a change is waiting, the output stays silent. One that takes the
+    // place of another keeps its fade and its time.
+    if (waiting) {
+      waiting.change = change;
+      pipeline.pendingPlayback = waiting;
+      return;
+    }
+    const next = { change };
+    pipeline.pendingPlayback = next;
     setPipelineEnabled(pipeline, active);
-    window.setTimeout(change, PLAYER_CHANGE_DELAY_MS);
+    window.setTimeout(() => {
+      if (pipeline.pendingPlayback !== next) return;
+      pipeline.pendingPlayback = null;
+      next.change();
+    }, PLAYER_CHANGE_DELAY_MS);
   }
 
   function createPipeline(media) {

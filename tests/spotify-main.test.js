@@ -156,6 +156,29 @@ function outputGains(context) {
   );
 }
 
+// Runs the engine's timers and the audio clock together, a millisecond at a
+// time, so what is heard doesn't depend on how busy the machine is. `during`
+// is called each millisecond with the time since the start; the result is
+// how loud the unchanged path and the effect were at each.
+function runClock(harness, milliseconds, during) {
+  const { window } = harness;
+  const windowSetTimeout = window.setTimeout;
+  const context = () => FakeAudioContext.instances[0];
+  const start = context()?.currentTime ?? 0;
+  const timers = [];
+  const heard = [];
+  let now = 0;
+  window.setTimeout = (callback, delay) => timers.push({ callback, at: now + delay });
+  for (; now < milliseconds; now++) {
+    if (context()) context().currentTime = start + now / 1000;
+    for (const timer of timers.filter(({ at }) => at === now)) timer.callback();
+    during(now);
+    heard.push(outputGains(context()).map(({ gain }) => gain.valueAt(context().currentTime)));
+  }
+  window.setTimeout = windowSetTimeout;
+  return heard;
+}
+
 describe('Spotify main-world audio engine', () => {
   afterEach(() => {
     for (const window of openWindows) window.close();
@@ -736,6 +759,73 @@ describe('Spotify main-world audio engine', () => {
     assert.equal(media.playbackRate, 1.5);
     assert.equal(media.preservesPitch, true);
     assert.equal(unchanged.gain.value, 1);
+
+    harness.dom.window.close();
+  });
+
+  // A held arrow key or a dragged slider sends a change about every 16 ms.
+  // Each one that came while the first still waited once started the wait
+  // again, so the song stayed silent until the changes stopped.
+  test('ends the silence of the first use on time while the settings keep changing', () => {
+    const harness = setup();
+    const { media } = harness;
+    media.dispatchEvent(new harness.window.Event('playing'));
+    const settings = (time) => ({ ...SETTINGS, keepPitch: false, speed: 0.6 + time / 4000, reverb: time / 8 });
+    const speeds = [];
+    const heard = runClock(harness, 1000, (now) => {
+      if (now <= 640 && now % 16 === 0) harness.apply(true, settings(now));
+      speeds.push(media.playbackRate);
+    });
+
+    // The player changes 40 ms after the first change, to the latest speed.
+    assert.equal(speeds[39], 1);
+    assert.equal(speeds[40], settings(32).speed);
+    assert.equal(media.preservesPitch, false);
+    // Silent for its click, then back for good while the changes go on. Each
+    // of them aims the fade-in anew, so its last part takes a little longer.
+    const effect = heard.map(([, processed]) => processed);
+    assert.ok(effect.slice(0, 120).every((level) => level === 0));
+    assert.ok(effect.slice(166).every((level) => level > 0.7));
+    assert.ok(effect.at(-1) === 1);
+    assert.equal(media.playbackRate, settings(640).speed);
+    assert.equal(FakeAudioContext.instances[0].gains[2].gain.valueAt(1), 0.8 * 0.7);
+
+    harness.dom.window.close();
+  });
+
+  test('gives a podcast its own speed and pitch correction when the effect is turned off while a change waits', async () => {
+    const harness = setup();
+    const { media } = harness;
+    const follows = { ...SETTINGS, keepPitch: false };
+    media.playbackRate = 1.5;
+    media.dispatchEvent(new harness.window.Event('playing'));
+
+    // At the first use, before the effect has changed the player at all.
+    let heard = runClock(harness, 300, (now) => {
+      if (now === 0) harness.apply(true, follows);
+      if (now === 25) harness.apply(false);
+      assert.equal(media.playbackRate, 1.5);
+      assert.equal(media.preservesPitch, true);
+    });
+    assert.deepEqual(heard.at(-1), [1, 0]);
+
+    // While the effect, long on, changes its pitch mode.
+    harness.apply(true, follows);
+    await settle();
+    assert.equal(media.playbackRate, SETTINGS.speed);
+    const [unchanged, processed] = outputGains(FakeAudioContext.instances[0]);
+    heard = runClock(harness, 300, (now) => {
+      if (now === 0) harness.apply(true, { ...follows, keepPitch: true });
+      if (now !== 25) return;
+      const fades = [unchanged, processed].map(({ gain }) => gain.ramps.length);
+      harness.apply(false);
+      // The fade under way goes on as it is.
+      assert.deepEqual([unchanged, processed].map(({ gain }) => gain.ramps.length), fades);
+    });
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+    assert.deepEqual(heard[40], [0, 0]);
+    assert.deepEqual(heard[166], [1, 0]);
 
     harness.dom.window.close();
   });
