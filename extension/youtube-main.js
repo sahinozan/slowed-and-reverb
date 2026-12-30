@@ -110,6 +110,7 @@
   const CAPTURE_SILENCE_SECONDS = FIREFOX ? 0.25 : 0;
 
   const HAVE_METADATA = 1;
+  const HAVE_CURRENT_DATA = 2;
   const MEDIA_SETTLE_MS = 100;
   const MAX_ACTIVE_PIPELINES = 32;
 
@@ -118,7 +119,7 @@
   let saturationCurve = null;
   const pipelines = new WeakMap();
   const activePipelines = new Map();
-  const pendingMetadata = new WeakSet();
+  const pendingData = new WeakSet();
   let mediaProcessTimer = null;
 
   let currentSettings = { ...NEUTRAL_SETTINGS };
@@ -578,6 +579,10 @@
     }
   }
 
+  function openAudioContext() {
+    audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
+  }
+
   function createPipeline(media) {
     if (media.mediaKeys) {
       drmDetected = true;
@@ -586,9 +591,7 @@
 
     if (activePipelines.size >= MAX_ACTIVE_PIPELINES) return null;
 
-    if (!audioContext) {
-      audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    }
+    openAudioContext();
     resumeAudioContext();
 
     const context = audioContext;
@@ -763,17 +766,27 @@
     playerDetected = mediaElements.length > 0;
 
     for (const media of mediaElements) {
-      // A replacement player may already have fired loadedmetadata by the time
-      // YouTube attaches it to the document. Attach as soon as metadata exists
-      // so we do not wait forever for an event that has already happened.
-      if (!effectEnabled || pipelines.has(media) || media.readyState >= HAVE_METADATA) {
+      // A player is taken once it has something to play, and not before: a
+      // site gives a protected player its keys after the metadata, Firefox
+      // refuses them for a player that has been taken, and only the keys show
+      // that it is protected. A replacement player may already have fired
+      // loadeddata by the time YouTube attaches it to the document, so we do
+      // not wait forever for an event that has already happened.
+      if (!effectEnabled || pipelines.has(media) || media.readyState >= HAVE_CURRENT_DATA) {
         applySettings(media);
-      } else if (!pendingMetadata.has(media)) {
-        pendingMetadata.add(media);
+      } else if (!pendingData.has(media)) {
+        pendingData.add(media);
+        // Opened only then, the context takes Chromium long enough for the
+        // song's first 20 ms or so to be heard without the effect.
+        const prepare = () => {
+          if (effectEnabled && !media.mediaKeys) openAudioContext();
+        };
+        if (media.readyState >= HAVE_METADATA) prepare();
+        else media.addEventListener('loadedmetadata', prepare, { once: true });
         media.addEventListener(
-          'loadedmetadata',
+          'loadeddata',
           () => {
-            pendingMetadata.delete(media);
+            pendingData.delete(media);
             if (media.isConnected) {
               applySettings(media);
               if (blockReason()) effectEnabled = false;
@@ -882,18 +895,6 @@
     }, BRIDGE_CHECK_MS);
   }
 
-  function process(requestId, waitForPage) {
-    const run = () => {
-      processMediaElements();
-      postState(requestId);
-    };
-    if (waitForPage && document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', run, { once: true });
-    } else {
-      run();
-    }
-  }
-
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.data?.channel !== CHANNEL) return;
     const { type, requestId = null } = event.data;
@@ -906,10 +907,13 @@
       revision = event.data.revision ?? null;
       currentSettings = normalizeSettings(event.data.settings);
       effectEnabled = event.data.enabled === true;
-      // State restored after a reload waits for the page's players.
-      process(requestId, event.data.restoring === true);
+      processMediaElements();
+      postState(requestId);
     } else if (type === 'GET_STATE') {
       postState(requestId);
     }
   });
+
+  // For a content.js that is in the page before this (see its READY).
+  window.postMessage({ channel: CHANNEL, type: 'READY', version: VERSION }, '*');
 })();

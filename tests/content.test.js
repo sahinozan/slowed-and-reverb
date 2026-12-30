@@ -19,6 +19,8 @@ const SETTINGS = {
   eqHigh: 4
 };
 
+const REMEMBERED = { enabled: true, settings: SETTINGS, url: 'https://www.youtube.com/watch?v=previous' };
+
 // The two gains that play to the speakers: the unchanged path, then the effect.
 function outputGains(context) {
   return context.gains.filter((node) =>
@@ -813,13 +815,7 @@ describe('content script audio processing', () => {
   });
 
   test('restores remembered state after reinjection', async (t) => {
-    const harness = await createContentHarness({
-      remembered: {
-        enabled: true,
-        settings: SETTINGS,
-        url: 'https://www.youtube.com/watch?v=previous'
-      }
-    });
+    const harness = await createContentHarness({ remembered: REMEMBERED });
     t.after(() => close(harness));
 
     assert.equal(harness.media.playbackRate, SETTINGS.speed);
@@ -829,6 +825,84 @@ describe('content script audio processing', () => {
       ),
       true
     );
+  });
+
+  test('restores remembered state while the page is still loading', async (t) => {
+    const harness = await createContentHarness({ engineComesLater: true, remembered: REMEMBERED });
+    t.after(() => close(harness));
+    Object.defineProperty(harness.window.document, 'readyState', { configurable: true, value: 'loading' });
+    harness.injectEngine();
+
+    await waitFor(() => harness.media.playbackRate === SETTINGS.speed);
+  });
+
+  // The tab can go to another page between the two injections. content.js is
+  // then in the new page without the engine, which the next injection brings.
+  test('gives the effect to an engine that comes after content.js stopped waiting for it', async (t) => {
+    const harness = await createContentHarness({ engineComesLater: true, remembered: REMEMBERED });
+    t.after(() => close(harness));
+    await harness.letTimePass(5000);
+    assert.equal(harness.media.playbackRate, 1);
+
+    harness.injectEngine();
+    await waitFor(() => harness.media.playbackRate === SETTINGS.speed);
+    const state = await harness.dispatch({ type: 'GET_STATE' });
+    assert.equal(state.enabled, true);
+    assert.equal(state.processingActive, true);
+    assert.equal(harness.context.sources.length, 1);
+    const reports = harness.runtimeMessages.filter(({ type }) => type === 'CONTENT_STATE_CHANGED');
+    assert.deepEqual(reports.map(({ enabled, processingActive }) => [enabled, processingActive]), [[true, true]]);
+  });
+
+  test('answers a change asked for before the engine came', async (t) => {
+    const harness = await createContentHarness({ engineComesLater: true });
+    t.after(() => close(harness));
+    const change = harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    await harness.letTimePass(1000);
+    harness.injectEngine();
+    assert.equal((await change).success, true);
+
+    // Past the limit on the engine's answer, which must not turn it off.
+    await harness.letTimePass(5000);
+    const state = await harness.dispatch({ type: 'GET_STATE' });
+    assert.equal(state.enabled, true);
+    assert.equal(state.blocked, false);
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
+    assert.equal(harness.context.sources.length, 1);
+  });
+
+  // Reported, "off" would replace the state remembered for the next reload.
+  test('does not report an effect that is off when the engine comes late', async (t) => {
+    const harness = await createContentHarness({ engineComesLater: true });
+    t.after(() => close(harness));
+    harness.injectEngine();
+    await harness.letTimePass(100);
+    assert.equal((await harness.dispatch({ type: 'GET_STATE' })).playerDetected, true);
+    assert.ok(harness.runtimeMessages.every(({ type }) => type !== 'CONTENT_STATE_CHANGED'));
+  });
+
+  test("an engine's arrival changes nothing that is heard of an effect already on", async (t) => {
+    const harness = await createContentHarness();
+    t.after(() => close(harness));
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    const { context, media } = harness;
+    const settingsOf = () => [...context.gains, ...context.filters].map((node) => node.gain);
+    const before = settingsOf().map((param) => param.value);
+    let playerChanges = 0;
+    media.addEventListener('ratechange', () => playerChanges++);
+
+    const from = context.currentTime;
+    const ready = harness.pageMessages.find(({ type }) => type === 'READY');
+    harness.window.postMessage(ready);
+    await harness.letTimePass(100);
+    assert.equal(harness.pageMessages.filter(({ type }) => type === 'APPLY').length, 3);
+
+    assert.equal(playerChanges, 0);
+    assert.equal(context.sources.length, 1);
+    settingsOf().forEach((param, index) => {
+      assert.ok(Math.abs(param.value - before[index]) < 1e-9);
+      assert.ok(largestStep(param, from, from + 0.2) < 1e-9);
+    });
   });
 
   test('does not alter speed or pitch on live media', async (t) => {
@@ -947,7 +1021,7 @@ describe('content script audio processing', () => {
     assert.equal(state.pending, false);
   });
 
-  test('attaches a replacement player whose metadata loaded before insertion', async (t) => {
+  test('attaches a replacement player whose first sound loaded before insertion', async (t) => {
     const harness = await createContentHarness();
     t.after(() => close(harness));
     await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
@@ -957,7 +1031,7 @@ describe('content script audio processing', () => {
     Object.defineProperties(replacement, {
       duration: { configurable: true, value: 240 },
       mediaKeys: { configurable: true, value: null },
-      readyState: { configurable: true, value: 1 }
+      readyState: { configurable: true, value: 2 }
     });
     replacement.playbackRate = 1;
     harness.window.document.body.appendChild(replacement);
@@ -969,6 +1043,37 @@ describe('content script audio processing', () => {
     assert.equal(state.processingActive, true);
     assert.equal(state.pending, false);
   });
+
+  // Firefox refuses a protected player its keys once the engine has taken it,
+  // and the song then never starts. A site sets them after the metadata, and
+  // there is nothing to play before they are set.
+  for (const [title, keys, expected] of [
+    ['takes a player once it has something to play', null, { sources: 1, rate: SETTINGS.speed, reason: null }],
+    ['leaves a player alone that gets its keys after its metadata', {}, { sources: 0, rate: 1, reason: 'drm' }]
+  ]) {
+    test(title, async (t) => {
+      const harness = await createContentHarness({ readyState: 0 });
+      t.after(() => close(harness));
+      const { media } = harness;
+      const loads = (event, properties) => {
+        for (const [name, value] of Object.entries(properties)) Object.defineProperty(media, name, { configurable: true, value });
+        media.dispatchEvent(new harness.window.Event(event));
+      };
+      await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+      assert.equal(harness.context, undefined);
+
+      // The context is open by the time the song starts.
+      loads('loadedmetadata', { readyState: 1 });
+      assert.equal(harness.context.sources.length, 0);
+      assert.equal((await harness.dispatch({ type: 'GET_STATE' })).pending, true);
+
+      loads('loadeddata', { readyState: 2, mediaKeys: keys });
+      const state = await harness.dispatch({ type: 'GET_STATE' });
+      assert.equal(harness.context.sources.length, expected.sources);
+      assert.equal(media.playbackRate, expected.rate);
+      assert.equal(state.blockReason, expected.reason);
+    });
+  }
 
   test('reapplies speed when a reused media element starts playing', async (t) => {
     const harness = await createContentHarness();

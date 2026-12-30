@@ -86,11 +86,13 @@ function addTestDriver(extensionDir) {
   }
   if (message.site === 'tab-playback') {
     const { tabId } = message.state;
+    // Neither can be asked while one page gives way to another.
+    const askPage = (asked) => asked.catch(() => null);
     return Promise.all([
       browser.tabs.get(tabId),
-      browser.scripting.executeScript({ target: { tabId }, func: () => document.getElementById('player')?.playbackRate ?? null }),
-      browser.tabs.sendMessage(tabId, { type: 'GET_STATE' }).catch(() => null)
-    ]).then(([tab, [{ result }], state]) => ({ status: tab.status, rate: result, active: state?.processingActive ?? false }));
+      askPage(browser.scripting.executeScript({ target: { tabId }, func: () => document.getElementById('player')?.playbackRate })),
+      askPage(browser.tabs.sendMessage(tabId, { type: 'GET_STATE' }))
+    ]).then(([tab, player, state]) => ({ status: tab.status, rate: player?.[0].result ?? null, active: state?.processingActive ?? false }));
   }
   if (message.site === 'tab-goes') {
     const { tabId, url } = message.state;

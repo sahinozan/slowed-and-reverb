@@ -354,13 +354,22 @@ async function createContentHarness(options = {}) {
   }
   install(options);
 
+  const settled = () => waitFor(() => messagesOnTheWay === 0);
+  const injectEngine = () => window.eval(engineSource);
+
+  // `engineComesLater` leaves the engine out, for the test to inject: the tab
+  // went to this page after the engine went into the one before.
   async function inject() {
     runtimeMessage = connectExtension(installed.manifestVersion);
-    window.eval(engineSource);
+    if (!options.engineComesLater) {
+      injectEngine();
+      // What the engine says on arrival is over before content.js comes.
+      await settled();
+    }
     window.eval(settingsSource);
     window.eval(installed.version === undefined ? source : releasedAs(source, installed.version));
     // Lets content.js and the engine finish their first exchange.
-    if (options.settle !== false) await waitFor(() => messagesOnTheWay === 0);
+    if (options.settle !== false) await settled();
   }
 
   // Lets `ms` pass on the page's timers at once: those due by then run in
@@ -450,6 +459,8 @@ async function createContentHarness(options = {}) {
     turnOff,
     warnings,
     getContext: () => FakeAudioContext.instances[0],
+    injectEngine,
+    letTimePass,
     window
   };
 }
