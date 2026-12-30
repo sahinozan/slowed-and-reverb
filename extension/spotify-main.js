@@ -173,7 +173,7 @@
     const played = kept.findLastIndex((point) => point.time <= context.currentTime);
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
     // Nor may it go to sleep partway through.
-    if (points.some((point) => point.value !== value)) pipeline.fineAt = window.performance.now();
+    pipeline.fineAt = window.performance.now();
   }
 
   function smoothTo(context, param, value) {
@@ -672,15 +672,14 @@
   // for a minute, the context sleeps. Asked with every check on the bridge,
   // it goes by what the player and the context say of themselves then, and
   // not by which events came or what was asked for before. So whatever went
-  // wrong, a song that plays gets its sound back by itself. Without the
-  // bridge there is no check, and the context isn't put to sleep.
+  // wrong, a song that plays gets its sound back by itself.
   function tendPipeline(pipeline) {
     const { asleep, context, fineAt } = pipeline;
     const running = context.state === 'running';
     const sinceFine = window.performance.now() - fineAt;
     if (!plays(pipeline)) {
       if (running && sinceFine >= IDLE_MS) sleep(pipeline);
-    } else if (running && !asleep) {
+    } else if (running) {
       pipeline.fineAt = window.performance.now();
     } else if (sinceFine >= (asleep ? RETRY_MS : START_MS)) {
       // From the start: see handleOutputError.
@@ -696,7 +695,6 @@
   // once a minute, and a little late, so that the rest is over.
   function handleOutputError(pipeline) {
     sleep(pipeline);
-    pipeline.fineAt = window.performance.now();
     window.setTimeout(() => tendPipeline(pipeline), RETRY_MS + 100);
   }
 
@@ -843,8 +841,12 @@
       }
       if (bridgeAnswers()) return;
 
-      window.clearInterval(bridgeCheckTimer);
-      bridgeCheckTimer = null;
+      // The rule goes on until the context runs, and leaves it running.
+      const suspended = (media) => pipelines.get(media)?.context.state === 'suspended';
+      if (!SLEEPS || ![...mediaElements].some(suspended)) {
+        window.clearInterval(bridgeCheckTimer);
+        bridgeCheckTimer = null;
+      } else if (!enabled) return;
       applyToAll(NEUTRAL_SETTINGS, false);
     }, BRIDGE_CHECK_MS);
   }

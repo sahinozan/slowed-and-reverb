@@ -379,15 +379,14 @@
   // none has for a minute, it sleeps. Asked with every check on the bridge,
   // it goes by what the players and the context say of themselves then, and
   // not by which events came or what was asked for before. So whatever went
-  // wrong, a song that plays gets its sound back by itself. Without the
-  // bridge there is no check, and the context isn't put to sleep.
+  // wrong, a song that plays gets its sound back by itself.
   function tendAudioContext() {
     if (!SLEEPS || !audioContext) return;
     const running = audioContext.state === 'running';
     const sinceFine = window.performance.now() - fineAt;
     if (!somethingPlays()) {
       if (running && sinceFine >= IDLE_MS) sleep();
-    } else if (running && !asleep) {
+    } else if (running) {
       fineAt = window.performance.now();
     } else if (sinceFine >= (asleep ? RETRY_MS : START_MS)) {
       // From the start: see handleOutputError.
@@ -403,7 +402,6 @@
   // once a minute, and a little late, so that the rest is over.
   function handleOutputError() {
     sleep();
-    fineAt = window.performance.now();
     window.setTimeout(tendAudioContext, RETRY_MS + 100);
   }
 
@@ -670,7 +668,6 @@
 
     if (!audioContext) {
       audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      fineAt = window.performance.now();
       if (SLEEPS) audioContext.addEventListener('error', handleOutputError);
     }
     resumeAudioContext();
@@ -957,8 +954,11 @@
       tendAudioContext();
       if (bridgeAnswers()) return;
 
-      window.clearInterval(bridgeCheckTimer);
-      bridgeCheckTimer = null;
+      // The rule goes on until the context runs, and leaves it running.
+      if (!SLEEPS || audioContext?.state !== 'suspended') {
+        window.clearInterval(bridgeCheckTimer);
+        bridgeCheckTimer = null;
+      }
       if (effectEnabled) {
         effectEnabled = false;
         processMediaElements();

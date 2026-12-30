@@ -1376,28 +1376,45 @@ describe('content script audio processing', () => {
     assert.deepEqual(outputLevels(harness), [0, 1]);
   });
 
-  // The check on the bridge ends with the extension, and in a tab hidden for
-  // over five minutes it runs once a minute.
+  // In a tab hidden for over five minutes the check on the bridge runs once a
+  // minute, which is too long to wait.
   test('tries a sound output that failed again without the check on the bridge', async (t) => {
     const harness = await sleepingHarness(t);
-    const { context } = harness;
-    await harness.turnOff();
+    const { context, window } = harness;
     context.failures = 3;
     setPlayer(harness.media, { paused: false });
     tell(harness, 'play');
+    await flushPromises();
+    window.clearInterval(harness.bridgeTimer());
     await harness.letTimePass(3500);
     assert.equal(context.failures, 0);
     assert.equal(context.state, 'running');
-    assert.deepEqual(outputLevels(harness), [1, 0]);
   });
 
-  // Nothing would notice a song the context missed.
-  test('never goes to sleep once the extension is gone', async (t) => {
-    const harness = await playingHarness(t);
+  // A page stays open when the extension is updated, and its songs have to be
+  // heard with nothing but the page's old engine there.
+  test('goes on looking for a song once the extension is gone, until one plays', async (t) => {
+    const harness = await sleepingHarness(t);
+    const { context, media } = harness;
     await harness.turnOff();
+    await harness.letTimePass(5000);
+    assert.deepEqual(context.asked, []);
+    // No event says so, and the browser doesn't answer at first.
+    context.held = new Promise(() => {});
+    setPlayer(media, { paused: false });
+    await harness.letTimePass(1000);
+    context.held = null;
+    await harness.letTimePass(10_000);
+    assert.deepEqual(context.asked, ['resume', 'suspend', 'resume']);
+    assert.equal(context.state, 'running');
+    assert.equal(media.playbackRate, 1);
+    assert.deepEqual(outputLevels(harness), [1, 0]);
+
+    // From then on the context just runs.
     pause(harness);
     await harness.letTimePass(OVER_A_MINUTE);
-    assert.deepEqual(harness.context.asked, []);
+    assert.equal(context.asked.length, 3);
+    assert.equal(harness.bridgeTimer(), undefined);
   });
 
   test('leaves nothing of a silent gap behind when the sound output fails in it', async (t) => {

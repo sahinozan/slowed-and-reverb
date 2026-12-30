@@ -180,7 +180,12 @@ function setup(options = {}) {
     );
   }
 
-  return { apply, dom, letTimePass, media, statusMessages, timerDelays: work.delays, warnings, window };
+  // As in a tab hidden for long, where the check on the bridge comes too late.
+  function stopChecks() {
+    for (const [id, { every }] of work.long) if (every) window.clearInterval(id);
+  }
+
+  return { apply, dom, letTimePass, media, stopChecks, statusMessages, timerDelays: work.delays, warnings, window };
 }
 
 const FIREFOX_USER_AGENT = 'Mozilla/5.0 (Macintosh; rv:158.0) Gecko/20100101 Firefox/158.0';
@@ -863,8 +868,16 @@ describe('Spotify main-world audio engine', () => {
     });
   }
 
-  test('keeps the audio context running in Firefox', async () => {
-    const harness = await playingHarness({ userAgent: FIREFOX_USER_AGENT });
+  for (const [title, options] of [
+    ['Firefox', { userAgent: FIREFOX_USER_AGENT }],
+    // Which doesn't say when the sound output fails.
+    ['an old Chromium', {}]
+  ]) test(`keeps the audio context running in ${title}`, async (t) => {
+    if (title !== 'Firefox') {
+      delete FakeAudioContext.prototype.onerror;
+      t.after(() => (FakeAudioContext.prototype.onerror = null));
+    }
+    const harness = await playingHarness(options);
     assert.equal(harness.context.listeners.size, 0);
     setPlayer(harness, { paused: true }, 'pause');
     await harness.letTimePass(OVER_A_MINUTE);
@@ -918,7 +931,7 @@ describe('Spotify main-world audio engine', () => {
     const harness = await playingHarness();
     setPlayer(harness, { paused: true }, 'pause');
     await harness.letTimePass(MINUTE - 300);
-    harness.apply(true, { ...SETTINGS, keepPitch: false });
+    harness.apply(false);
     await settle();
     assert.equal(harness.media.preservesPitch, false);
     await harness.letTimePass(1000);
@@ -993,20 +1006,34 @@ describe('Spotify main-world audio engine', () => {
     assert.equal(context.state, 'running');
   });
 
-  // The check on the bridge ends with the extension, and in a tab hidden for
-  // over five minutes it runs once a minute.
   test('tries a sound output that failed again without the check on the bridge', async () => {
     const harness = await sleepingHarness();
-    const { context, window } = harness;
+    harness.context.failures = 3;
+    setPlayer(harness, { paused: false }, 'play');
+    harness.stopChecks();
+    await harness.letTimePass(3500);
+    assert.equal(harness.context.failures, 0);
+    assert.equal(harness.context.state, 'running');
+  });
+
+  test('goes on looking for a song once the extension is gone, until one plays', async () => {
+    const harness = await sleepingHarness();
+    const { context, statusMessages, window } = harness;
     window.document.addEventListener('SLOWED_REVERB_SPOTIFY_CHECK', (event) => event.stopImmediatePropagation(), true);
     await harness.letTimePass(300);
-    context.failures = 3;
-    setPlayer(harness, { paused: false }, 'play');
-    await harness.letTimePass(3500);
+    const told = statusMessages.length;
+    await harness.letTimePass(5000);
+    assert.deepEqual(asked(harness), []);
+    assert.equal(statusMessages.length, told);
+    // No event says so, and the sound output fails at first.
+    context.failures = 2;
+    setPlayer(harness, { paused: false });
+    await harness.letTimePass(3000);
     assert.equal(context.failures, 0);
     assert.equal(context.state, 'running');
+    assert.deepEqual(outputGains(context).map(({ gain }) => gain.value), [1, 0]);
 
-    // And without it the context isn't put to sleep.
+    // From then on the context just runs.
     context.asked.length = 0;
     setPlayer(harness, { paused: true }, 'pause');
     await harness.letTimePass(OVER_A_MINUTE);

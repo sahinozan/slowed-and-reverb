@@ -330,7 +330,9 @@ async function createContentHarness(options = {}) {
     timers.delete(id);
   }
   window.setTimeout = (callback, delay = 0, ...args) => addTimer(callback, delay, args, false);
-  window.setInterval = (callback, delay = 0, ...args) => addTimer(callback, delay, args, true);
+  // The engine's check on the extension is the only one that repeats.
+  let bridgeTimer = null;
+  window.setInterval = (callback, delay = 0, ...args) => (bridgeTimer = addTimer(callback, delay, args, true));
   window.clearTimeout = removeTimer;
   window.clearInterval = removeTimer;
 
@@ -462,6 +464,7 @@ async function createContentHarness(options = {}) {
     get context() {
       return FakeAudioContext.instances[0];
     },
+    bridgeTimer: () => (timers.has(bridgeTimer) ? bridgeTimer : undefined),
     dispatch,
     dom,
     letTimePass,
