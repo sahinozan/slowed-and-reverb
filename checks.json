@@ -33,7 +33,7 @@
     "audio-hosted": {
       "by": "workflow",
       "workflow": ".github/workflows/audio-capture-trial.yml",
-      "about": "Both jobs of the Audio suites workflow passed on the pull request's final commit, none skipped or canceled. GitHub starts it by itself. It isn't a required check, so look."
+      "about": "Both jobs of the Audio suites workflow passed on the pull request's final commit, none skipped or canceled. GitHub starts it by itself, for a draft only once it is marked ready for review. It isn't a required check, so look."
     },
     "audio-mac": {
       "by": "hand",

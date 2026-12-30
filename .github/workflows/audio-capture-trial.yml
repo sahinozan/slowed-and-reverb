@@ -9,7 +9,10 @@ name: Audio suites
 # Their failures stay visible; nothing here is allowed to fail quietly.
 
 on:
+  # The usual events, and a draft being marked ready for review: the jobs
+  # don't run while a pull request is a draft (see their `if`).
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '.github/workflows/audio-capture-trial.yml'
       # The jobs' Node.js version.
@@ -78,6 +81,10 @@ concurrency:
 jobs:
   linux:
     name: Audio suites, ${{ matrix.name }} (Ubuntu, PulseAudio null sink)
+    # Only the run on a pull request's final commit counts, and a draft's
+    # commits aren't final. Marking it ready starts this. To hear about a
+    # draft sooner, start the workflow by hand on its branch.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     strategy:
       # One browser's failure doesn't stop the other's run.
