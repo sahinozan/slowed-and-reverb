@@ -1,14 +1,18 @@
 version: 2
 updates:
+  # Monthly, not weekly: an update changes the lockfile or a workflow, so it
+  # starts nearly every check, the hosted audio suites included, and starts
+  # them again each time it is brought up to date with main. Security updates
+  # don't follow this schedule: they still come at once.
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     # Match min-release-age in .npmrc. Security updates don't wait for it.
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
-    # One pull request a week for each group instead of one for each tool.
+    # One pull request a month for each group instead of one for each tool.
     # The browser drivers stay apart: the browser and audio suites run
     # through them, so their updates are the likeliest to change those
     # results, and the other tools' updates needn't wait on them. Major
@@ -30,7 +34,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     # Match min-release-age in .npmrc.
     cooldown:
       default-days: 7

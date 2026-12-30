@@ -62,9 +62,8 @@ const stageOf = (file) => limiterStage(fs.readFileSync(path.join(root, file), 'u
 const settingsOf = (node) => ['threshold', 'knee', 'ratio', 'attack', 'release'].map((key) => node[key].value);
 const targets = (node) => node.connections.map(({ target }) => target);
 
-// Nodes are compared one by one and never printed. A node in an engine's
-// graph leads to its whole page, and printing that for a failed comparison
-// (as assert.equal and assert.deepEqual do) takes all the memory there is.
+// Nodes are compared one by one, by identity, and a failure says what was
+// compared instead of printing the nodes.
 function leadsTo(node, expected, what) {
   const actual = targets(node);
   assert.ok(actual.length === expected.length && actual.every((target, index) => target === expected[index]), what);
