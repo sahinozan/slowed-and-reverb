@@ -828,16 +828,35 @@ describe('content script audio processing', () => {
   });
 
   test('restores remembered state while the page is still loading', async (t) => {
-    const harness = await createContentHarness({ engineComesLater: true, remembered: REMEMBERED });
+    const harness = await createContentHarness({ remembered: REMEMBERED, state: 'loading' });
     t.after(() => close(harness));
-    Object.defineProperty(harness.window.document, 'readyState', { configurable: true, value: 'loading' });
-    harness.injectEngine();
 
-    await waitFor(() => harness.media.playbackRate === SETTINGS.speed);
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
+  });
+
+  // A busy page can take longer than content.js gives the engine to answer.
+  test('waits for the engine for as long as the page is loading', async (t) => {
+    const harness = await createContentHarness({ engineComesLater: true, state: 'loading' });
+    t.after(() => close(harness));
+    let answer = null;
+    const change = harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    change.then((response) => {
+      answer = response;
+    });
+    await harness.letTimePass(10_000);
+    assert.equal(answer, null);
+
+    // From then on it has the usual time to answer.
+    harness.window.document.dispatchEvent(new harness.window.Event('DOMContentLoaded'));
+    await harness.letTimePass(1900);
+    assert.equal(answer, null);
+    await harness.letTimePass(200);
+    assert.equal((await change).blockReason, 'unsupported');
   });
 
   // The tab can go to another page between the two injections. content.js is
-  // then in the new page without the engine, which the next injection brings.
+  // then in the new page without the engine, which the next injection brings,
+  // and the background script asks for the state after every injection.
   test('gives the effect to an engine that comes after content.js stopped waiting for it', async (t) => {
     const harness = await createContentHarness({ engineComesLater: true, remembered: REMEMBERED });
     t.after(() => close(harness));
@@ -845,83 +864,30 @@ describe('content script audio processing', () => {
     assert.equal(harness.media.playbackRate, 1);
 
     harness.injectEngine();
-    await waitFor(() => harness.media.playbackRate === SETTINGS.speed);
     const state = await harness.dispatch({ type: 'GET_STATE' });
     assert.equal(state.enabled, true);
     assert.equal(state.processingActive, true);
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
     assert.equal(harness.context.sources.length, 1);
     const reports = harness.runtimeMessages.filter(({ type }) => type === 'CONTENT_STATE_CHANGED');
     assert.deepEqual(reports.map(({ enabled, processingActive }) => [enabled, processingActive]), [[true, true]]);
   });
 
-  test('answers a change asked for before the engine came', async (t) => {
-    const harness = await createContentHarness({ engineComesLater: true });
-    t.after(() => close(harness));
-    const change = harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
-    await harness.letTimePass(1000);
-    harness.injectEngine();
-    assert.equal((await change).success, true);
-
-    // Past the limit on the engine's answer, which must not turn it off.
-    await harness.letTimePass(5000);
-    const state = await harness.dispatch({ type: 'GET_STATE' });
-    assert.equal(state.enabled, true);
-    assert.equal(state.blocked, false);
-    assert.equal(harness.media.playbackRate, SETTINGS.speed);
-    assert.equal(harness.context.sources.length, 1);
-  });
-
+  // YouTube says it has gone to a page while that page is still loading.
   // Reported, "off" would replace the state remembered for the next reload.
-  test('does not report an effect that is off when the engine comes late', async (t) => {
-    const harness = await createContentHarness({ engineComesLater: true });
-    t.after(() => close(harness));
-    harness.injectEngine();
-    await harness.letTimePass(100);
-    assert.equal((await harness.dispatch({ type: 'GET_STATE' })).playerDetected, true);
-    assert.ok(harness.runtimeMessages.every(({ type }) => type !== 'CONTENT_STATE_CHANGED'));
-  });
-
-  test("an engine's arrival changes nothing that is heard of an effect already on", async (t) => {
-    const harness = await createContentHarness();
-    t.after(() => close(harness));
-    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
-    const { context, media } = harness;
-    const settingsOf = () => [...context.gains, ...context.filters].map((node) => node.gain);
-    const before = settingsOf().map((param) => param.value);
-    let playerChanges = 0;
-    media.addEventListener('ratechange', () => playerChanges++);
-
-    const from = context.currentTime;
-    const ready = harness.pageMessages.find(({ type }) => type === 'READY');
-    harness.window.postMessage(ready);
-    await harness.letTimePass(100);
-    assert.equal(harness.pageMessages.filter(({ type }) => type === 'APPLY').length, 3);
-
-    assert.equal(playerChanges, 0);
-    assert.equal(context.sources.length, 1);
-    settingsOf().forEach((param, index) => {
-      assert.ok(Math.abs(param.value - before[index]) < 1e-9);
-      assert.ok(largestStep(param, from, from + 0.2) < 1e-9);
-    });
-  });
-
-  // Firefox can put content.js into the page before the engine's arrival is
-  // heard, and that can be before the background script has answered.
-  test('keeps a remembered effect that is told while a new engine answers', async (t) => {
+  test('does not report an engine that has not been told the remembered state', async (t) => {
     let tell;
     const remembered = new Promise((resolve) => {
       tell = resolve;
     });
-    const harness = await createContentHarness({ engineComesLater: true, remembered });
+    const harness = await createContentHarness({ remembered });
     t.after(() => close(harness));
-    harness.injectEngine();
-    // By then the engine has been told "off", and hasn't answered yet.
-    setTimeout(() => tell(REMEMBERED), 0);
+    harness.window.document.dispatchEvent(new harness.window.Event('yt-navigate-finish'));
+    await harness.letTimePass(100);
+    tell(REMEMBERED);
     await harness.letTimePass(200);
 
-    assert.deepEqual(harness.pageMessages.filter(({ type }) => type === 'APPLY').map(({ enabled }) => enabled), [false, true]);
     assert.equal(harness.media.playbackRate, SETTINGS.speed);
-    assert.equal((await harness.dispatch({ type: 'GET_STATE' })).enabled, true);
     const reports = harness.runtimeMessages.filter(({ type }) => type === 'CONTENT_STATE_CHANGED');
     assert.ok(reports.length > 0 && reports.every(({ enabled }) => enabled));
   });
@@ -951,6 +917,44 @@ describe('content script audio processing', () => {
     assert.equal(state.live, true);
     assert.equal(state.enabled, true);
     assert.equal(harness.context.gains[2].gain.value, 0.35);
+  });
+
+  test('gives a live stream normal speed when its mark comes while the page loads', async (t) => {
+    const harness = await createContentHarness({ state: 'loading' });
+    t.after(() => close(harness));
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
+    const { document } = harness.window;
+    const badge = document.createElement('span');
+    badge.className = 'ytp-live-badge-is-livehead';
+    document.body.append(badge);
+
+    harness.window.dispatchEvent(new harness.window.Event('load'));
+    await harness.letTimePass(100);
+    assert.equal(harness.media.playbackRate, 1);
+    assert.equal((await harness.dispatch({ type: 'GET_STATE' })).live, true);
+  });
+
+  test('changes nothing that is heard when a page has loaded with the effect on', async (t) => {
+    const harness = await createContentHarness({ state: 'loading' });
+    t.after(() => close(harness));
+    await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    const { context, media } = harness;
+    const settingsOf = () => [...context.gains, ...context.filters].map((node) => node.gain);
+    const before = settingsOf().map((param) => param.value);
+    let playerChanges = 0;
+    media.addEventListener('ratechange', () => playerChanges++);
+
+    const from = context.currentTime;
+    harness.window.dispatchEvent(new harness.window.Event('load'));
+    await harness.letTimePass(100);
+
+    assert.equal(playerChanges, 0);
+    assert.equal(context.sources.length, 1);
+    settingsOf().forEach((param, index) => {
+      assert.ok(Math.abs(param.value - before[index]) < 1e-9);
+      assert.ok(largestStep(param, from, from + 0.2) < 1e-9);
+    });
   });
 
   test('reports every site outside the release support list as unsupported', async (t) => {

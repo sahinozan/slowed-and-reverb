@@ -864,6 +864,12 @@
       postState(null, true);
     });
 
+    // A page's mark for a live stream can come after the stream has begun to
+    // play, so a player taken while the page was loading is looked at again.
+    window.addEventListener('load', () => {
+      if (effectEnabled) processMediaElements();
+    }, { once: true });
+
     // Browsers may require a later page gesture before a suspended AudioContext can resume.
     document.addEventListener('click', resumeAudioContext);
   }
@@ -913,7 +919,4 @@
       postState(requestId);
     }
   });
-
-  // For a content.js that is in the page before this (see its READY).
-  window.postMessage({ channel: CHANNEL, type: 'READY', version: VERSION }, '*');
 })();

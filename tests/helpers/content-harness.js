@@ -246,7 +246,9 @@ async function createContentHarness(options = {}) {
   const runtimeMessages = [];
   const warnings = [];
 
-  Object.defineProperty(window.document, 'readyState', { configurable: true, value: 'complete' });
+  Object.defineProperty(window.document, 'readyState', { configurable: true, value: options.state ?? 'complete' });
+  // jsdom's own `load` comes at any time; a test sends the page's itself.
+  await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
   window.AudioContext = FakeAudioContext;
   window.webkitAudioContext = FakeAudioContext;
   window.console.warn = (...args) => warnings.push(args);
@@ -354,22 +356,17 @@ async function createContentHarness(options = {}) {
   }
   install(options);
 
-  const settled = () => waitFor(() => messagesOnTheWay === 0);
   const injectEngine = () => window.eval(engineSource);
 
   // `engineComesLater` leaves the engine out, for the test to inject: the tab
   // went to this page after the engine went into the one before.
   async function inject() {
     runtimeMessage = connectExtension(installed.manifestVersion);
-    if (!options.engineComesLater) {
-      injectEngine();
-      // What the engine says on arrival is over before content.js comes.
-      await settled();
-    }
+    if (!options.engineComesLater) injectEngine();
     window.eval(settingsSource);
     window.eval(installed.version === undefined ? source : releasedAs(source, installed.version));
     // Lets content.js and the engine finish their first exchange.
-    if (options.settle !== false) await settled();
+    if (options.settle !== false) await waitFor(() => messagesOnTheWay === 0);
   }
 
   // Lets `ms` pass on the page's timers at once: those due by then run in

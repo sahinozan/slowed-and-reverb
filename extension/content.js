@@ -61,18 +61,26 @@
   // if the engine never answers.
   function askEngine(message) {
     const requestId = nextRequestId++;
-    const ask = () => window.postMessage({ channel: CHANNEL, ...message, requestId }, '*');
     return new Promise((resolve) => {
-      const timer = window.setTimeout(() => {
-        pendingRequests.delete(requestId);
-        resolve(null);
-      }, ENGINE_TIMEOUT_MS);
-      const answer = (state) => {
-        window.clearTimeout(timer);
-        resolve(state);
+      let timer;
+      const startLimit = () => {
+        timer = window.setTimeout(() => {
+          pendingRequests.delete(requestId);
+          resolve(null);
+        }, ENGINE_TIMEOUT_MS);
       };
-      pendingRequests.set(requestId, { ask, answer });
-      ask();
+      // A page that is still loading can be too busy to answer in time.
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startLimit, { once: true });
+      } else {
+        startLimit();
+      }
+      pendingRequests.set(requestId, (state) => {
+        window.clearTimeout(timer);
+        document.removeEventListener('DOMContentLoaded', startLimit);
+        resolve(state);
+      });
+      window.postMessage({ channel: CHANNEL, ...message, requestId }, '*');
     });
   }
 
@@ -108,12 +116,13 @@
       });
   }
 
-  // Gives an engine that is new to this script what the script holds.
+  // Gives the engine what this script holds.
   function startEngine() {
     const enabled = effectEnabled;
     return applyToEngine().then((state) => {
       // Reporting "off" here would overwrite the remembered state for the next reload.
       if (enabled && state) notifyStateChanged(state);
+      return state;
     });
   }
 
@@ -141,20 +150,10 @@
     // turned off, and messaging it then throws.
     if (!extensionRunning()) return;
     if (event.source !== window || event.data?.channel !== CHANNEL) return;
-    if (event.data.type !== 'READY' && event.data.type !== 'STATE') return;
+    if (event.data.type !== 'STATE') return;
     engineAnswered = true;
     // Engines from 1.1.1 and earlier report no version.
     if (event.data.version !== VERSION) engineOutdated = true;
-
-    if (event.data.type === 'READY') {
-      // The engine is injected first, so its READY comes before this script
-      // does, unless the tab went to another page between the two. Then this
-      // script is in the new page alone, until a later injection brings the
-      // engine, and nothing it said before that was heard.
-      for (const { ask } of pendingRequests.values()) ask();
-      startEngine();
-      return;
-    }
 
     const state = {
       revision: event.data.revision,
@@ -164,12 +163,14 @@
       playerDetected: event.data.playerDetected === true,
       processingActive: event.data.processingActive === true
     };
-    const request = pendingRequests.get(event.data.requestId);
-    if (request) {
+    const resolve = pendingRequests.get(event.data.requestId);
+    if (resolve) {
       pendingRequests.delete(event.data.requestId);
-      request.answer(state);
+      resolve(state);
     }
-    if (event.data.notify) {
+    // An engine that has been told nothing yet is off because of that, and
+    // reporting it would overwrite the remembered state.
+    if (event.data.notify && state.revision !== null) {
       adoptEngineState(state);
       notifyStateChanged(state);
     }
@@ -194,6 +195,12 @@
     } else if (message.type === 'GET_STATE') {
       const answer = isSupportedHost ? askEngine({ type: 'GET_STATE' }) : Promise.resolve(null);
       answer.then((state) => {
+        // The tab can go to another page between the two injections. This
+        // script is then in the new page alone, and the engine that a later
+        // injection brings has yet to be told what this script holds.
+        const told = !state || !effectEnabled || state.revision === stateRevision;
+        return told ? state : startEngine().then((started) => started ?? state);
+      }).then((state) => {
         sendResponse({
           enabled: effectEnabled,
           settings: currentSettings,
@@ -229,9 +236,6 @@
       // A newer change from the popup wins over the remembered state.
       if (stateRevision !== restoreRevision) return;
       if (remembered?.enabled) {
-        // A change of its own: an engine heard before this has been told
-        // "off", and its answer to that may still be on the way.
-        stateRevision++;
         currentSettings = remembered.settings;
         effectEnabled = true;
       }
