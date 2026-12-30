@@ -4,20 +4,30 @@ function clone(value) {
   return value === undefined ? undefined : structuredClone(value);
 }
 
-function createEvent() {
+// Like the browsers' events: a listener is there once however often it is
+// added, and Chromium's events refuse a filter. `takesFilter` is Firefox's
+// tabs.onUpdated, which keeps the filter; the fake calls the listener for
+// every event all the same.
+function createEvent({ takesFilter = false } = {}) {
   const listeners = [];
 
   return {
     listeners,
-    addListener(listener) {
+    filter: undefined,
+    addListener(listener, filter) {
+      if (filter !== undefined && !takesFilter) {
+        throw new TypeError('This event does not support filters');
+      }
+      if (listeners.includes(listener)) return;
       listeners.push(listener);
+      this.filter = filter;
     },
     removeListener(listener) {
       const index = listeners.indexOf(listener);
       if (index >= 0) listeners.splice(index, 1);
     },
     async emit(...args) {
-      for (const listener of listeners) await listener(...args);
+      for (const listener of [...listeners]) await listener(...args);
     }
   };
 }
@@ -69,7 +79,8 @@ function createBrowserApi(options = {}) {
     runtimeMessage: createEvent(),
     tabActivated: createEvent(),
     tabRemoved: createEvent(),
-    tabUpdated: createEvent()
+    tabReplaced: createEvent(),
+    tabUpdated: createEvent({ takesFilter: options.firefox })
   };
   const local = new StorageArea(options.local);
   const session = new StorageArea(options.session);
@@ -158,6 +169,7 @@ function createBrowserApi(options = {}) {
     tabs: {
       onActivated: events.tabActivated,
       onRemoved: events.tabRemoved,
+      onReplaced: events.tabReplaced,
       onUpdated: events.tabUpdated,
       async query() {
         calls.order.push('tabs.query');

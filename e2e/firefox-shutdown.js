@@ -614,6 +614,22 @@ for (const [update, rollback] of UPDATES) {
   });
 }
 
+// Firefox tells the background script only about pages of the supported sites
+// that the extension may read, as the script asks it to.
+test('restores the effect after a reload in Firefox', async () => {
+  assert.equal((await browser.installExtension(extensionDir)).id, EXTENSION_ID);
+  const page = await openPlayingFixture('reloaded');
+  await turnOn(page, 'youtube');
+  await expectPlayback(page, 'youtube', true, 5_000);
+
+  await page.reload();
+  await startPlaying(page);
+  await expectPlayback(page, 'youtube', true, 5_000);
+
+  await browser.uninstallExtension(EXTENSION_ID);
+  await page.close();
+});
+
 // The popup's look at a tab that is still loading waits in a script
 // injection, which waits for the page. After five seconds the popup says
 // that the page is loading, and it counts on the browser ending that wait:

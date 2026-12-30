@@ -462,6 +462,54 @@ for (const [update, rollback] of [
   });
 }
 
+// The browser starts the extension's script for every tab event it listens to,
+// on any site, so it listens only for tabs whose settings it remembers. This
+// reads what the real browser says it listens to: the script itself never
+// stops here, as Playwright is attached to it. The toolbar icon can't be read,
+// so a badge stands in for it, which Chromium clears together with the icon.
+test('listens to the tabs only for one that has the effect, and restores it after a reload', async ({
+  extension
+}) => {
+  const { context, serviceWorker } = extension;
+  const url = `${extension.fixtureUrl}?followed`;
+  const listensTo = () =>
+    serviceWorker.evaluate(() =>
+      ['onUpdated', 'onRemoved', 'onReplaced', 'onActivated'].filter((name) => chrome.tabs[name].hasListeners())
+    );
+  const page = await context.newPage();
+  // The tabs of the tests before this one, some with the effect on.
+  for (const open of context.pages()) if (open !== page) await open.close();
+  await expect.poll(listensTo).toEqual([]);
+
+  await page.goto(url);
+  const tab = await fixtureTab(serviceWorker, url);
+  const badge = () => serviceWorker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), tab.id);
+  await serviceWorker.evaluate((tabId) => chrome.action.setBadgeText({ tabId, text: 'on' }), tab.id);
+  const other = await context.newPage();
+  await page.bringToFront();
+  await page.evaluate(() => history.pushState({}, '', '?followed&song=2'));
+  expect(await badge()).toBe('on');
+  await page.goto(url);
+  expect(await badge()).toBe('');
+  await other.close();
+
+  const popup = await openPopupPage(extension, tab.id);
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+  await expect.poll(listensTo).toEqual(['onUpdated', 'onRemoved', 'onReplaced']);
+  await page.reload();
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+
+  await popup.reload();
+  await expect(popup.getByLabel('Toggle audio effects')).toBeChecked();
+  await popup.locator('.header-power .switch-slider').click();
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 1);
+  await expect.poll(listensTo).toEqual(['onRemoved', 'onReplaced']);
+
+  await page.close();
+  await expect.poll(listensTo).toEqual([]);
+  expect(await serviceWorker.evaluate(() => chrome.storage.session.get())).toEqual({});
+});
+
 // This test turns the extension off and on again, which replaces its service
 // worker, so it stays last in the file.
 test('puts the audio back when the extension is turned off in the browser', async ({

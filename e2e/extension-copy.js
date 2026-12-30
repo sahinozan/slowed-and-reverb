@@ -110,7 +110,7 @@ function prepareTestExtension(tempRoot, builtExtensionDir, target) {
 
   // Production intentionally accepts only YouTube hosts. Patch the disposable
   // E2E copy so the local audio fixture can exercise the same runtime path.
-  const supportPatches = new Map([
+  const supportPatches = [
     [
       'content.js',
       [
@@ -127,8 +127,10 @@ function prepareTestExtension(tempRoot, builtExtensionDir, target) {
         `  return ${lookup}(url) !== null;`,
         `  try {\n    if (new URL(url).hostname === '127.0.0.1') return true;\n  } catch {}\n  return ${lookup}(url) !== null;`
       ]
-    ])
-  ]);
+    ]),
+    // The pages Firefox reports to the background script.
+    ['background.js', ['    urls: [', "    urls: ['http://127.0.0.1/*', "]]
+  ];
 
   for (const [file, [needle, replacement]] of supportPatches) {
     const filePath = path.join(extensionDir, file);

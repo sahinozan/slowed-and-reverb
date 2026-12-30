@@ -153,6 +153,7 @@ function tabStateKey(tabId) {
 async function rememberTabState(tabId, url, enabled, settings) {
   const origin = getOrigin(url);
   if (!origin) return;
+  updateRememberedTabs((tabs) => tabs.set(tabId, Boolean(enabled)));
   await api.storage.session.set({
     [tabStateKey(tabId)]: { origin, enabled: Boolean(enabled), settings: normalizeSettings(settings) }
   });
@@ -170,7 +171,25 @@ async function recallTabState(tabId, url) {
 }
 
 async function forgetTabState(tabId) {
+  updateRememberedTabs((tabs) => tabs.delete(tabId));
   await api.storage.session.remove(tabStateKey(tabId));
+}
+
+// The remembered tabs, each with whether its effect is on: what was stored
+// when this script started, and every change made since. They decide which
+// tab events are listened to (listenToTabs).
+const rememberedTabs = api.storage.session.get(null).then((stored) => new Map(
+  Object.entries(stored)
+    .filter(([key]) => key.startsWith(TAB_STATE_PREFIX))
+    .map(([key, entry]) => [Number(key.slice(TAB_STATE_PREFIX.length)), Boolean(entry?.enabled)])
+));
+
+// If the stored tabs can't be read, every listener stays.
+function updateRememberedTabs(change) {
+  rememberedTabs.then((tabs) => {
+    change(tabs);
+    listenToTabs(tabs);
+  }).catch(() => {});
 }
 
 // The tab's last shortcut in this run of the script, or null when there
@@ -527,46 +546,73 @@ api.runtime.onStartup.addListener(() => {
   syncSpotifyRegistration().catch(() => {});
 });
 
-api.tabs.onRemoved.addListener((tabId) => {
+function handleTabRemoved(tabId) {
   shortcutCounts.delete(tabId);
   spotifyBridgeTabs.delete(tabId);
   youtubeTabs.delete(tabId);
   forgetTabState(tabId).catch(() => {});
-});
+}
 
-api.tabs.onActivated.addListener(async ({ tabId }) => {
-  let tabUrl = null;
-  try {
-    tabUrl = (await api.tabs.get(tabId)).url;
-  } catch {}
-  const remembered = tabUrl ? await recallTabState(tabId, tabUrl) : null;
-  if (!remembered?.enabled) {
-    await setTabIcon(tabId, false);
-    return;
-  }
-  const state = await getTabState(tabId);
-  await setTabIcon(tabId, Boolean(state?.enabled));
-});
+// Chromium gives a tab a new number when it unloads the page to save memory,
+// and the old number never closes.
+function handleTabReplaced(addedTabId, removedTabId) {
+  handleTabRemoved(removedTabId);
+}
 
-api.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+// Restores the effect after a page has loaded. Both browsers put a tab's icon
+// back to the manifest's, which is the one for "off", when it goes to a new
+// page, and keep it otherwise, also while another tab is in front. So the
+// icon is set only for a tab with the effect to restore.
+async function handleTabUpdated(tabId, changeInfo, tab) {
   if (changeInfo.status === 'loading') {
     const trackedOrigin = youtubeTabs.get(tabId);
     if (trackedOrigin && trackedOrigin !== getYouTubePermissionOrigin(tab.url)) {
       youtubeTabs.delete(tabId);
     }
-    setTabIcon(tabId, false);
     return;
   }
 
   if (changeInfo.status !== 'complete' || !RESTORABLE_URL.test(tab.url ?? '')) return;
 
   const remembered = await recallTabState(tabId, tab.url);
-  if (!remembered?.enabled) {
-    await setTabIcon(tabId, false);
-    return;
-  }
+  if (!remembered?.enabled) return;
 
   // Injection asks this worker for remembered state and restores it inside the page.
   const state = await getTabState(tabId);
   await setTabIcon(tabId, Boolean(state?.enabled));
-});
+}
+
+// The browser starts this script for each event it listens to, in any tab of
+// any site, so it listens to no more than the remembered tabs need.
+//
+// Both listeners are added here, whatever is remembered: an event that starts
+// the script is handed only to the listeners that are there by the end of its
+// first run. Firefox takes a filter, and then starts the script only for
+// pages of the supported sites that the extension may read. Chromium has no
+// filter for this event and throws, but there a listener that is removed no
+// longer starts the script. In Firefox it still would (Mozilla bug 1899767).
+let filtersTabUpdates = true;
+api.tabs.onRemoved.addListener(handleTabRemoved);
+try {
+  api.tabs.onUpdated.addListener(handleTabUpdated, {
+    urls: [...Object.values(YOUTUBE_PERMISSION_ORIGINS), SPOTIFY_ORIGIN],
+    properties: ['status']
+  });
+} catch {
+  filtersTabUpdates = false;
+  api.tabs.onUpdated.addListener(handleTabUpdated);
+  api.tabs.onReplaced.addListener(handleTabReplaced);
+}
+
+// Removes the listeners nothing needs, and adds them again once something
+// does: a closed tab matters while any tab is remembered, and a page load
+// while one is remembered with the effect on.
+function listenToTabs(tabs) {
+  if (filtersTabUpdates) return;
+  const listen = (event, listener, needed) =>
+    needed ? event.addListener(listener) : event.removeListener(listener);
+  listen(api.tabs.onRemoved, handleTabRemoved, tabs.size > 0);
+  listen(api.tabs.onReplaced, handleTabReplaced, tabs.size > 0);
+  listen(api.tabs.onUpdated, handleTabUpdated, [...tabs.values()].includes(true));
+}
+updateRememberedTabs(() => {});

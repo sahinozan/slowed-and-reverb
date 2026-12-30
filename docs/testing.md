@@ -30,9 +30,11 @@ the background script and checks that the popup shows what the shortcut did;
 no key pressed in a test reaches the browser's shortcuts, so pressing a real
 one with the popup open is checked by hand. It opens the popup on a page that
 is still loading and checks that the popup says so after five seconds, with
-no reload offered, and shows the tab once the page has loaded. The popup there is a page in a
-tab, not the browser's popup window, so closing the real one is still checked
-by hand.
+no reload offered, and shows the tab once the page has loaded. It checks that
+the extension listens to the tabs only while it remembers one, that the
+effect is back after a reload, and that Chromium itself clears a tab's icon
+on a new page. The popup there is a page in a tab, not the browser's popup
+window, so closing the real one is still checked by hand.
 
 ## The extension in Firefox
 
@@ -41,8 +43,8 @@ puppeteer-core. It turns the effects on for the same fixture, turns the
 extension off through Firefox's add-on manager, and checks that each player
 is back to normal speed, captured once, and playing only through the
 unchanged path; it does the same again after turning the extension back on
-and removing it. It checks that Spotify's own speed resets cause no silent
-gaps. It also updates an earlier version with a YouTube page open, and with a
+and removing it. It checks that the effect is back after a reload, and that
+Spotify's own speed resets cause no silent gaps. It also updates an earlier version with a YouTube page open, and with a
 Spotify page open before turning the extension off and on, and checks that
 each old engine stays off until the page is reloaded. It checks that a script
 injection waiting for a page that is still loading ends once the page has
