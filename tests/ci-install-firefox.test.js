@@ -5,9 +5,10 @@
 // gives, uname says Linux and sha512sum checks with Node. The archive is a
 // real .tar.xz holding a fake firefox/application.ini. Each case that should
 // be refused must stop before anything is unpacked or FIREFOX_BIN is set.
+// Each case has a folder of its own, so four run at a time.
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -33,13 +34,24 @@ const SIGNED = [
 ];
 const NOT_SIGNED = "isn't signed by Mozilla's release subkey";
 
+// Runs a command to its end, without holding up the cases beside it.
+function run(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => (output += text));
+    child.once('error', reject);
+    child.once('close', (status) => resolve({ status, output }));
+  });
+}
+
 function stub(dir, name, body) {
   fs.writeFileSync(path.join(dir, name), body, { mode: 0o755 });
 }
 
 // A fixture folder for `version`, with the archive holding `holds` as its
 // Firefox version. `sums` makes the SHA512SUMS lines from the archive's hash.
-function setUp({ version = '159.0', holds = version, sums = (hash, file) => [`${hash}  ${file}`] } = {}) {
+async function setUp({ version = '159.0', holds = version, sums = (hash, file) => [`${hash}  ${file}`] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-install-firefox-'));
   const fixtures = path.join(dir, 'fixtures');
   const stubs = path.join(dir, 'stubs');
@@ -48,8 +60,8 @@ function setUp({ version = '159.0', holds = version, sums = (hash, file) => [`${
   fs.writeFileSync(path.join(dir, 'tree', 'firefox', 'application.ini'), `[App]\nVersion=${holds}\n`);
   fs.writeFileSync(path.join(dir, 'tree', 'firefox', 'firefox'), '#!/bin/sh\n', { mode: 0o755 });
   const tarball = path.join(fixtures, `firefox-${version}.tar.xz`);
-  const packed = spawnSync('tar', ['-cJf', tarball, '-C', path.join(dir, 'tree'), 'firefox']);
-  assert.equal(packed.status, 0, String(packed.stderr));
+  const packed = await run('tar', ['-cJf', tarball, '-C', path.join(dir, 'tree'), 'firefox']);
+  assert.equal(packed.status, 0, packed.output);
   const hash = crypto.createHash('sha512').update(fs.readFileSync(tarball)).digest('hex');
   const file = `linux-x86_64/en-US/firefox-${version}.tar.xz`;
   const other = `${'0'.repeat(128)}  linux-x86_64/de/firefox-${version}.tar.xz`;
@@ -85,7 +97,7 @@ process.exit(crypto.createHash('sha512').update(fs.readFileSync(file)).digest('h
   return { dir, fixtures, stubs, temp, version, calls: path.join(dir, 'calls.txt'), env: path.join(dir, 'github-env') };
 }
 
-function install(setup, { status = SIGNED, gpgExit = 0, version = setup.version, actions = 'true', failUrl } = {}) {
+async function install(setup, { status = SIGNED, gpgExit = 0, version = setup.version, actions = 'true', failUrl } = {}) {
   const env = {
     PATH: `${setup.stubs}:${process.env.PATH}`,
     HOME: setup.dir,
@@ -99,11 +111,11 @@ function install(setup, { status = SIGNED, gpgExit = 0, version = setup.version,
     ...(actions ? { GITHUB_ACTIONS: actions } : {}),
     ...(failUrl ? { FAIL_URL: failUrl } : {})
   };
-  const result = spawnSync('bash', [SCRIPT], { env, encoding: 'utf8' });
+  const { status: exit, output } = await run('bash', [SCRIPT], { env });
   const work = path.join(setup.temp, `firefox-${version}`);
   return {
-    status: result.status,
-    output: result.stdout + result.stderr,
+    status: exit,
+    output,
     unpacked: fs.existsSync(path.join(work, 'firefox')),
     githubEnv: fs.existsSync(setup.env) ? fs.readFileSync(setup.env, 'utf8') : '',
     calls: fs.existsSync(setup.calls) ? fs.readFileSync(setup.calls, 'utf8').trim().split('\n') : [],
@@ -121,67 +133,84 @@ function refused(result, message, because) {
 }
 
 // A fresh fixture for each case, so no case runs into another's files.
-function fresh(t, options) {
-  const setup = setUp(options);
+async function fresh(t, options) {
+  const setup = await setUp(options);
   t.after(() => fs.rmSync(setup.dir, { recursive: true, force: true }));
   return setup;
 }
 
 const skip = process.platform === 'win32' && 'the script is for a Linux runner and runs through bash';
 
-describe('scripts/ci-install-firefox.sh', { skip }, () => {
-  test('installs a release signed by the pinned subkey, matching its hash and version', (t) => {
-    const setup = fresh(t);
-    const result = install(setup);
+describe('scripts/ci-install-firefox.sh', { skip, concurrency: 4 }, () => {
+  test('installs a release signed by the pinned subkey, matching its hash and version', async (t) => {
+    const setup = await fresh(t);
+    const result = await install(setup);
     assert.equal(result.status, 0, result.output);
     assert.equal(result.githubEnv, `FIREFOX_BIN=${result.work}/firefox/firefox\n`);
     assert.deepEqual(result.calls, ['KEY', 'SHA512SUMS', 'SHA512SUMS.asc', 'linux-x86_64/en-US/firefox-159.0.tar.xz']
       .map((file) => `https://archive.mozilla.org/pub/firefox/releases/159.0/${file}`));
   });
 
-  test('refuses a signature GnuPG reports as revoked, expired, bad or unchecked, or by another key', (t) => {
-    const cases = {
-      'a revoked signing key, though GnuPG exits 0': [...SIGNED, '[GNUPG:] REVKEYSIG 678E455D76767AA3 Mozilla'],
-      'a revoked signing key, as GnuPG reports it': ['[GNUPG:] REVKEYSIG 678E455D76767AA3 Mozilla', VALID],
-      'a revoked key, with no arguments': [...SIGNED, '[GNUPG:] KEYREVOKED'],
-      'an expired signing key': ['[GNUPG:] EXPKEYSIG 678E455D76767AA3 Mozilla', VALID],
-      'an expired signature': ['[GNUPG:] EXPSIG 678E455D76767AA3 Mozilla', VALID],
-      'a bad signature': ['[GNUPG:] BADSIG 678E455D76767AA3 Mozilla'],
-      'a signature that could not be checked': ['[GNUPG:] ERRSIG 678E455D76767AA3 1 10 00 1761148800 9 -'],
-      'a good signature and one that could not be checked': [...SIGNED, '[GNUPG:] ERRSIG 678E455D76767AA3 1 10 00 1761148800 9 -'],
-      'no public key': ['[GNUPG:] NO_PUBKEY 678E455D76767AA3'],
-      'another primary key': [GOOD, VALID.replace(PRIMARY, 'A'.repeat(40))],
-      'the revoked previous subkey': [GOOD, VALID.replace(SUBKEY, '09BEED63F3462A2DFFAB3B875ECB6497C1A20256')],
-      'two signatures': [...SIGNED, GOOD, VALID],
-      'a second VALIDSIG by another key': [...SIGNED, VALID.replace(SUBKEY, 'B'.repeat(40))],
-      'no signature at all': []
-    };
-    for (const [name, status] of Object.entries(cases)) refused(install(fresh(t), { status }), name, NOT_SIGNED);
-    refused(install(fresh(t), { gpgExit: 1 }), 'good status lines, but GnuPG exited 1', NOT_SIGNED);
+  // Signatures GnuPG reports as revoked, expired, bad or unchecked, or by
+  // another key.
+  const badSignatures = {
+    'a revoked signing key, though GnuPG exits 0': [...SIGNED, '[GNUPG:] REVKEYSIG 678E455D76767AA3 Mozilla'],
+    'a revoked signing key, as GnuPG reports it': ['[GNUPG:] REVKEYSIG 678E455D76767AA3 Mozilla', VALID],
+    'a revoked key, with no arguments': [...SIGNED, '[GNUPG:] KEYREVOKED'],
+    'an expired signing key': ['[GNUPG:] EXPKEYSIG 678E455D76767AA3 Mozilla', VALID],
+    'an expired signature': ['[GNUPG:] EXPSIG 678E455D76767AA3 Mozilla', VALID],
+    'a bad signature': ['[GNUPG:] BADSIG 678E455D76767AA3 Mozilla'],
+    'a signature that could not be checked': ['[GNUPG:] ERRSIG 678E455D76767AA3 1 10 00 1761148800 9 -'],
+    'a good signature and one that could not be checked': [...SIGNED, '[GNUPG:] ERRSIG 678E455D76767AA3 1 10 00 1761148800 9 -'],
+    'no public key': ['[GNUPG:] NO_PUBKEY 678E455D76767AA3'],
+    'another primary key': [GOOD, VALID.replace(PRIMARY, 'A'.repeat(40))],
+    'the revoked previous subkey': [GOOD, VALID.replace(SUBKEY, '09BEED63F3462A2DFFAB3B875ECB6497C1A20256')],
+    'two signatures': [...SIGNED, GOOD, VALID],
+    'a second VALIDSIG by another key': [...SIGNED, VALID.replace(SUBKEY, 'B'.repeat(40))],
+    'no signature at all': []
+  };
+  for (const [name, status] of Object.entries(badSignatures)) {
+    test(`refuses ${name}`, async (t) => {
+      refused(await install(await fresh(t), { status }), name, NOT_SIGNED);
+    });
+  }
+
+  test('refuses good status lines when GnuPG exited 1', async (t) => {
+    refused(await install(await fresh(t), { gpgExit: 1 }), 'good status lines, but GnuPG exited 1', NOT_SIGNED);
   });
 
-  test('refuses a release number that is not one, before downloading anything', (t) => {
-    for (const version of ['159.0; rm -rf /', '../158.0', '159', '159.0\n160.0', '159.0b2']) {
-      const result = install(fresh(t), { version });
+  for (const version of ['159.0; rm -rf /', '../158.0', '159', '159.0\n160.0', '159.0b2']) {
+    test(`refuses ${JSON.stringify(version)} as a release number, before downloading anything`, async (t) => {
+      const result = await install(await fresh(t), { version });
       refused(result, JSON.stringify(version), 'Not a Firefox release number');
       assert.deepEqual(result.calls, [], `${JSON.stringify(version)} downloaded something`);
-    }
-    const empty = install(fresh(t), { version: '' });
+    });
+  }
+
+  test('refuses an empty release number, before downloading anything', async (t) => {
+    const empty = await install(await fresh(t), { version: '' });
     refused(empty, 'no release', 'no Firefox release given');
     assert.deepEqual(empty.calls, []);
   });
 
-  test('refuses a failed download, a missing or doubled hash, a changed archive and another version inside', (t) => {
-    refused(install(fresh(t), { failUrl: 'firefox-159.0.tar.xz' }), 'a failed download', "Couldn't download https://archive.mozilla.org/pub/firefox/releases/159.0/linux-x86_64/en-US/firefox-159.0.tar.xz");
-    refused(install(fresh(t), { failUrl: 'SHA512SUMS.asc' }), 'a missing signature', "Couldn't download https://archive.mozilla.org/pub/firefox/releases/159.0/SHA512SUMS.asc");
-    refused(install(fresh(t, { sums: () => [] })), 'no hash for the file', 'no single hash');
-    refused(install(fresh(t, { sums: (hash, file) => [`${hash}  ${file}`, `${hash}  ${file}`] })), 'the hash given twice', 'no single hash');
-    refused(install(fresh(t, { sums: (hash, file) => [`${'a'.repeat(128)}  ${file}`] })), 'another hash', "doesn't match SHA512SUMS");
-    refused(install(fresh(t, { holds: '158.0' })), 'another version in the archive', 'holds Firefox 158.0, not 159.0');
-  });
+  // What can be wrong with the download, by the fixture's and the run's
+  // options, and what the script says about it.
+  const badDownloads = {
+    'a failed download': [{}, { failUrl: 'firefox-159.0.tar.xz' }, "Couldn't download https://archive.mozilla.org/pub/firefox/releases/159.0/linux-x86_64/en-US/firefox-159.0.tar.xz"],
+    'a missing signature': [{}, { failUrl: 'SHA512SUMS.asc' }, "Couldn't download https://archive.mozilla.org/pub/firefox/releases/159.0/SHA512SUMS.asc"],
+    'no hash for the file': [{ sums: () => [] }, {}, 'no single hash'],
+    'the hash given twice': [{ sums: (hash, file) => [`${hash}  ${file}`, `${hash}  ${file}`] }, {}, 'no single hash'],
+    'another hash': [{ sums: (hash, file) => [`${'a'.repeat(128)}  ${file}`] }, {}, "doesn't match SHA512SUMS"],
+    'another version in the archive': [{ holds: '158.0' }, {}, 'holds Firefox 158.0, not 159.0']
+  };
+  for (const [name, [fixture, options, because]] of Object.entries(badDownloads)) {
+    test(`refuses ${name}`, async (t) => {
+      refused(await install(await fresh(t, fixture), options), name, because);
+    });
+  }
 
-  test('runs only on a GitHub Actions runner', (t) => {
-    const result = install(fresh(t), { actions: null });
+  test('runs only on a GitHub Actions runner', async (t) => {
+    const result = await install(await fresh(t), { actions: null });
     refused(result, 'outside GitHub Actions', 'only for a disposable Linux runner');
     assert.deepEqual(result.calls, []);
   });
