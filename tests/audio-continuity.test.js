@@ -289,6 +289,8 @@ describe('audio regression span health', () => {
 });
 
 describe('audio regression historical controls', () => {
+  const { CHANGES, changesNamed, settingsAfter } = require('../e2e/audio-capture/regression');
+
   test('each defect put back still matches the code it changes exactly once', () => {
     for (const entry of HISTORY) {
       for (const { file, find, replace } of entry.mutations) {
@@ -319,6 +321,35 @@ describe('audio regression historical controls', () => {
       assert.equal(entry.sites.length, 1, entry.id);
     }
     for (const entry of HISTORY.filter(({ check }) => check.includes('speed'))) assert.deepEqual(entry.sites, ['spotify'], entry.id);
+  });
+
+  test('make the changes their defect needs, from the settings the whole check makes them from', () => {
+    // The settings before each change of the whole check.
+    const before = new Map();
+    CHANGES.reduce((settings, change) => {
+      before.set(change.label, settings);
+      return settingsAfter(settings, change);
+    }, changesNamed().from);
+    assert.equal(before.size, CHANGES.length, 'two changes share a name');
+    assert.deepEqual(changesNamed().changes, CHANGES);
+
+    const picky = HISTORY.filter(({ changes }) => changes);
+    assert.deepEqual(picky.map(({ id }) => id), HISTORY.filter(({ check }) => check === 'transitions').map(({ id }) => id));
+    for (const entry of picky) {
+      const { changes, from } = changesNamed(entry.changes);
+      assert.deepEqual(changes.map(({ label }) => label), entry.changes, `${entry.id}: in the check's order`);
+      changes.reduce((settings, change) => {
+        assert.deepEqual(settings, before.get(change.label), `${entry.id}: ${change.label}`);
+        return settingsAfter(settings, change);
+      }, from);
+      // Turning the effect on needs it turned off first.
+      assert.ok(!entry.changes.includes('turn on') || entry.changes.includes('turn off'), entry.id);
+      for (const during of entry.expect.flatMap((expected) => expected.during)) {
+        assert.ok(entry.changes.includes(during.replace(/^during /, '')), `${entry.id}: never makes the change it listens to ${during}`);
+      }
+    }
+    assert.throws(() => changesNamed(['reverb 40', 'reverb 41']), /no such changes/);
+    assert.throws(() => changesNamed([]), /no such changes/);
   });
 
   test('are caught only if every engine they were put back into fails as listed, each on its own', () => {

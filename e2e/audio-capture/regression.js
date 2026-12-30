@@ -250,6 +250,55 @@ function settingsChange(target, from, to) {
   return pitchChanges || speedClicks ? { silenceMs: DIP_MS } : NOTHING;
 }
 
+// The changes made while the song plays (transitionsCheck), in order: the
+// settings each one sets, or the effect turned off and on. The check makes
+// them all; a control can name the ones it needs (`changes` in history.js).
+const CHANGES = [
+  { label: 'reverb 40', set: { reverb: 40 } },
+  { label: 'pan to the middle', set: { pan: 0 } },
+  // Below normal speed all the way: in Firefox too the player changes at
+  // once, with no silence, for a small step and for a larger one.
+  { label: 'speed 0.81', set: { speed: 0.81 } },
+  { label: 'speed 0.9', set: { speed: 0.9 } },
+  // To normal speed and back the way it came. Firefox's player clicks at
+  // normal speed itself, so there the engines land just beside it, and
+  // neither change may click or go silent.
+  { label: 'speed 1, landing beside normal speed', set: { speed: 1 } },
+  { label: 'speed 0.9, back from beside normal speed', set: { speed: 0.9 } },
+  // From one side of normal speed to the other and back, the pitch
+  // following: Firefox's player clicks, so there the engines go silent
+  // around the change. Landing on normal speed from above is silent in
+  // neither browser.
+  { label: 'speed 1.1, across normal speed', set: { speed: 1.1 } },
+  { label: 'speed 1, landing beside normal speed from above', set: { speed: 1 } },
+  { label: 'speed 0.9, back across normal speed', set: { speed: 0.9 } },
+  // A dragged slider, which ends at the last pan it sweeps to.
+  { label: 'overlapping changes', sweep: [100, -100, 100, -100, 100, -100, 100, -100] },
+  { label: 'keep the pitch', set: { keepPitch: true } },
+  // With the pitch kept, Firefox's player doesn't click from one side of
+  // normal speed to the other, so the engines change it at once.
+  { label: 'speed 1.1, across normal speed with the pitch kept', set: { speed: 1.1 } },
+  { label: 'speed 0.9, back across with the pitch kept', set: { speed: 0.9 } },
+  { label: 'pitch following again', set: { keepPitch: false } },
+  // Off, the player is the page's, at normal speed itself.
+  { label: 'turn off', enabled: false },
+  { label: 'turn on', enabled: true }
+];
+
+// The settings after a change made with `settings`.
+function settingsAfter(settings, { set, sweep }) {
+  return sweep ? { ...settings, pan: sweep[sweep.length - 1] } : { ...settings, ...set };
+}
+
+// The changes named in `labels` (all of them if there are none) and the
+// settings to start from, so that the first is made from where it is made
+// among all of them.
+function changesNamed(labels) {
+  const changes = labels ? CHANGES.filter(({ label }) => labels.includes(label)) : CHANGES;
+  if (!changes.length || changes.length !== (labels ?? CHANGES).length) throw new Error(`no such changes: ${JSON.stringify(labels)}`);
+  return { changes, from: CHANGES.slice(0, CHANGES.indexOf(changes[0])).reduce(settingsAfter, EFFECT) };
+}
+
 function defineRegression(browser) {
   const artifacts = path.join(ARTIFACT_ROOT, browser.label);
   const target = browser.target;
@@ -807,12 +856,14 @@ function defineRegression(browser) {
 
     // Changes of each kind while the song plays through the effect: reverb,
     // pan, speed, changes overlapping as when a slider is dragged, the pitch
-    // mode, and turning the effect off and on.
-    async function transitionsCheck(site, name) {
-      const page = await openSite(site);
+    // mode, and turning the effect off and on. With `only`, just the changes
+    // named there, each made and heard the same way.
+    async function transitionsCheck(site, name, { only } = {}) {
+      const { changes, from } = changesNamed(only);
+      const page = await openSite(site, { settings: from });
       const span = await beginSpan(page, name);
-      let current = EFFECT;
-      let heard = effectExpect(EFFECT);
+      let current = from;
+      let heard = effectExpect(from);
       // A steady stretch after a change from what was `heard`. Where the
       // reverb still rings tones from before (ringingTones), the stretch is
       // checked twice: from SETTLE_MS after the change for everything else,
@@ -841,69 +892,55 @@ function defineRegression(browser) {
         player = playing;
         await settle(label, effectExpect(next), next);
       };
-      await hold(span, 'on', effectExpect(EFFECT), { settleMs: 0 });
-      await change('reverb 40', { ...current, reverb: 40 });
-      await change('pan to the middle', { ...current, pan: 0 });
-      // Below normal speed all the way: in Firefox too the player changes
-      // at once, with no silence, for a small step and for a larger one.
-      await change('speed 0.81', { ...current, speed: 0.81 });
-      await change('speed 0.9', { ...current, speed: 0.9 });
-      // To normal speed and back the way it came. Firefox's player clicks
-      // at normal speed itself, so there the engines land just beside it,
-      // and neither change may click or go silent.
-      await change('speed 1, landing beside normal speed', { ...current, speed: 1 });
-      await change('speed 0.9, back from beside normal speed', { ...current, speed: 0.9 });
-      // From one side of normal speed to the other and back, the pitch
-      // following: Firefox's player clicks, so there the engines go silent
-      // around the change. Landing on normal speed from above is silent in
-      // neither browser.
-      await change('speed 1.1, across normal speed', { ...current, speed: 1.1 });
-      await change('speed 1, landing beside normal speed from above', { ...current, speed: 1 });
-      await change('speed 0.9, back across normal speed', { ...current, speed: 0.9 });
 
       // A dragged slider: requests paced to reach the engine SWEEP_STEP_MS
       // apart, without waiting for the answers, so each one reaches it
       // while the fade the one before started is still under way. The
       // engine's own log of what reached it, not the pacing, decides
       // whether they did.
-      const sweep = [100, -100, 100, -100, 100, -100, 100, -100].map((pan) => ({ ...current, pan }));
-      const requestsFrom = await ask(page, 'its clock', () => performance.now());
-      const paced = await act(span, 'overlapping changes', NOTHING, () =>
-        runSweep(page, {
-          channel: CHANNEL,
-          engineChannels: ENGINE_CHANNELS,
-          requests: sweep.map((settings) => ({ settings, enabled: true })),
-          stepMs: SWEEP_STEP_MS
-        })
-      );
-      current = sweep[sweep.length - 1];
-      const requests = await ask(page, 'its engine requests', (atMs) => window.engineRequests.filter((request) => request.atMs >= atMs), requestsFrom);
-      const spacing = requests.slice(1).map((request, index) => Math.round((request.atMs - requests[index].atMs) * 10) / 10);
-      const overlapping = spacing.filter((gap) => gap >= OVERLAP_MS[0] && gap < OVERLAP_MS[1]).length;
-      span.actions[span.actions.length - 1].result = { spacingMs: spacing, overlapping, paced };
-      if (paced.stopped) {
-        span.checks.push({ code: 'setup', message: `the overlapping changes stopped: ${paced.stopped}` });
-      } else if (requests.length !== sweep.length || requests[requests.length - 1].pan !== current.pan) {
-        span.checks.push({ code: 'setup', message: `the engine got ${requests.length} requests, the last with pan ${requests[requests.length - 1]?.pan}` });
-      } else if (overlapping < MIN_OVERLAPPING) {
-        span.checks.push({
-          code: 'not-overlapping',
-          message: `only ${overlapping} requests reached the engine ${OVERLAP_MS[0]} to ${OVERLAP_MS[1]} ms after the one before (${spacing.join(', ')} ms apart; wanted ${MIN_OVERLAPPING})`
-        });
-      }
-      await settle('after overlapping changes', effectExpect(current), current);
+      const drag = async (label, pans) => {
+        const sweep = pans.map((pan) => ({ ...current, pan }));
+        const requestsFrom = await ask(page, 'its clock', () => performance.now());
+        const paced = await act(span, label, NOTHING, () =>
+          runSweep(page, {
+            channel: CHANNEL,
+            engineChannels: ENGINE_CHANNELS,
+            requests: sweep.map((settings) => ({ settings, enabled: true })),
+            stepMs: SWEEP_STEP_MS
+          })
+        );
+        current = sweep[sweep.length - 1];
+        const requests = await ask(page, 'its engine requests', (atMs) => window.engineRequests.filter((request) => request.atMs >= atMs), requestsFrom);
+        const spacing = requests.slice(1).map((request, index) => Math.round((request.atMs - requests[index].atMs) * 10) / 10);
+        const overlapping = spacing.filter((gap) => gap >= OVERLAP_MS[0] && gap < OVERLAP_MS[1]).length;
+        span.actions[span.actions.length - 1].result = { spacingMs: spacing, overlapping, paced };
+        if (paced.stopped) {
+          span.checks.push({ code: 'setup', message: `the overlapping changes stopped: ${paced.stopped}` });
+        } else if (requests.length !== sweep.length || requests[requests.length - 1].pan !== current.pan) {
+          span.checks.push({ code: 'setup', message: `the engine got ${requests.length} requests, the last with pan ${requests[requests.length - 1]?.pan}` });
+        } else if (overlapping < MIN_OVERLAPPING) {
+          span.checks.push({
+            code: 'not-overlapping',
+            message: `only ${overlapping} requests reached the engine ${OVERLAP_MS[0]} to ${OVERLAP_MS[1]} ms after the one before (${spacing.join(', ')} ms apart; wanted ${MIN_OVERLAPPING})`
+          });
+        }
+        await settle(`after ${label}`, effectExpect(current), current);
+      };
 
-      await change('keep the pitch', { ...current, keepPitch: true });
-      // With the pitch kept, Firefox's player doesn't click from one side
-      // of normal speed to the other, so the engines change it at once.
-      await change('speed 1.1, across normal speed with the pitch kept', { ...current, speed: 1.1 });
-      await change('speed 0.9, back across with the pitch kept', { ...current, speed: 0.9 });
-      await change('pitch following again', { ...current, keepPitch: false });
-      // Off, the player is the page's, at normal speed itself.
-      await act(span, 'turn off', settingsChange(target, player, { ...player, speed: 1 }), () => applyThroughExtension(page, current, false));
-      await settle('off', dryExpect(), { ...current, reverb: 0 });
-      await act(span, 'turn on', settingsChange(target, { ...player, speed: 1 }, player), () => applyThroughExtension(page, current, true));
-      await settle('on again', effectExpect(current), current);
+      // Off, the player is the page's, at normal speed itself; on again, it
+      // is back where it was.
+      const turn = async (label, on) => {
+        const off = { ...player, speed: 1 };
+        await act(span, label, settingsChange(target, on ? off : player, on ? player : off), () => applyThroughExtension(page, current, on));
+        await (on ? settle('on again', effectExpect(current), current) : settle('off', dryExpect(), { ...current, reverb: 0 }));
+      };
+
+      await hold(span, 'on', effectExpect(from), { settleMs: 0 });
+      for (const each of changes) {
+        if (each.sweep) await drag(each.label, each.sweep);
+        else if (each.set) await change(each.label, settingsAfter(current, each));
+        else await turn(each.label, each.enabled);
+      }
       const problems = await finishSpan(span);
       await closePage(page);
       return problems;
@@ -1202,8 +1239,7 @@ function defineRegression(browser) {
     // engine it was put back into, each on its own (controlVerdict in
     // history.js).
     const runCheck = {
-      transitions: (id, site) => transitionsCheck(site, `${id}-${site}`),
-      'overlapping changes': (id, site) => transitionsCheck(site, `${id}-${site}`),
+      transitions: (id, site, copy, { changes }) => transitionsCheck(site, `${id}-${site}`, { only: changes }),
       "Spotify's speed resets": (id) => spotifyResetsCheck(`${id}-spotify`),
       'a speed request during a waiting change': (id) => spotifyResetsCheck(`${id}-spotify`),
       'turning the extension off': (id, site) => lifecycleCheck(site, `${id}-${site}`),
@@ -1219,7 +1255,7 @@ function defineRegression(browser) {
         const results = [];
         const runAll = async () => {
           for (const site of entry.sites) {
-            results.push({ site, problems: await guarded(`${name}-${site}`, () => runCheck[entry.check](name, site, copy)) });
+            results.push({ site, problems: await guarded(`${name}-${site}`, () => runCheck[entry.check](name, site, copy, entry)) });
           }
         };
         if (entry.check === 'an update') {
@@ -1242,4 +1278,4 @@ function defineRegression(browser) {
   });
 }
 
-module.exports = { defineRegression, dryExpect, effectExpect, LATE_FRAME_MS, PHASE_SCAN_FROM_MS, ringingTones, withoutRinging };
+module.exports = { CHANGES, changesNamed, defineRegression, dryExpect, effectExpect, LATE_FRAME_MS, PHASE_SCAN_FROM_MS, ringingTones, settingsAfter, withoutRinging };
