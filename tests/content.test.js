@@ -845,6 +845,26 @@ describe('content script audio processing', () => {
     assert.equal(harness.context.gains[2].gain.value, 0.35);
   });
 
+  // The background script stores what the page reports as the tab's last
+  // settings, for the popup and "Toggle last preset" (issue #230).
+  test('reports the remembered settings, and not the defaults, when the effect was left off', async (t) => {
+    const harness = await createContentHarness({ remembered: { enabled: false, settings: SETTINGS } });
+    t.after(() => close(harness));
+    const reports = () =>
+      harness.runtimeMessages.filter(({ type }) => type === 'CONTENT_STATE_CHANGED');
+    assert.equal(harness.media.playbackRate, 1);
+    assert.equal(reports().length, 0);
+
+    // YouTube goes to another video without loading a new page.
+    harness.window.document.dispatchEvent(new harness.window.Event('yt-navigate-finish'));
+    await waitFor(() => reports().length > 0);
+
+    assert.equal(reports()[0].enabled, false);
+    assert.deepEqual(reports()[0].settings, SETTINGS);
+    assert.equal(harness.media.playbackRate, 1);
+    assert.equal(harness.context, undefined);
+  });
+
   test('reports every site outside the release support list as unsupported', async (t) => {
     const urls = [
       'https://www.twitch.tv/example',

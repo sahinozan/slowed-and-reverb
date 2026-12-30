@@ -4,7 +4,7 @@ const api = typeof browser !== 'undefined' ? browser : chrome;
 // the Firefox build lists settings.js before this file instead.
 if (typeof importScripts === 'function') importScripts('settings.js');
 
-const { PRESETS, normalize: normalizeSettings, match: settingsMatch } = SlowedReverbSettings;
+const { DEFAULTS, PRESETS, normalize: normalizeSettings, match: settingsMatch } = SlowedReverbSettings;
 
 const COMMAND_PRESETS = {
   'toggle-slowed-reverb': PRESETS.slowed,
@@ -336,8 +336,11 @@ api.commands.onCommand.addListener(async (command) => {
     return;
   }
 
-  const remembered = await recallTabState(tab.id, tab.url);
-  await applyShortcut(tab, remembered?.settings ?? PRESETS.slowed, true);
+  // Defaults are no last settings: turned on, they sound like no effect at
+  // all, and a page where the effect was never used reports them too.
+  const last = (await recallTabState(tab.id, tab.url))?.settings;
+  const audible = last && !settingsMatch(last, DEFAULTS);
+  await applyShortcut(tab, audible ? last : PRESETS.slowed, true);
 });
 
 // Does what a shortcut asks for. A shortcut works while the popup is open,

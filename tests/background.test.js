@@ -334,6 +334,84 @@ describe('background service worker', () => {
     assert.deepEqual(updates(crossOrigin.calls)[0].message.settings, SLOWED);
   });
 
+  // A page where the effect was never used reports it as off, with every
+  // setting at its default, and that is stored as what the tab had last. The
+  // shortcut turned it on as it was, and nothing sounded different (issue #230).
+  describe('"Toggle last preset" and settings that change nothing', () => {
+    const SPOTIFY = 'https://open.spotify.com/track/example';
+    const YOUTUBE = 'https://www.youtube.com/watch?v=one';
+    const open = (url) => setup({
+      activeTab: { id: 7, url },
+      grantedOrigins: ['https://open.spotify.com/*'],
+      onTabMessage(_tabId, message) {
+        return message.type === 'GET_STATE'
+          ? { enabled: false, settings: DEFAULT_SETTINGS, blocked: false }
+          : { success: true };
+      }
+    });
+    const pageReports = async (harness, url, settings) => {
+      await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'CONTENT_STATE_CHANGED', enabled: false, settings, processingActive: false },
+        { id: 'example', tab: { id: 7, url } }
+      );
+      await flushPromises();
+    };
+    const popupSends = (harness, url, settings, enabled) => dispatchRuntimeMessage(
+      harness.events.runtimeMessage,
+      { type: 'APPLY_TO_TAB', tabId: 7, url, settings, enabled },
+      { id: 'example', url: 'chrome-extension://example/popup.html' }
+    );
+    const turnedOnWith = async (harness) => {
+      await harness.events.command.emit('toggle-effect');
+      const { message } = updates(harness.calls).at(-1);
+      assert.equal(message.enabled, true);
+      return { ...message.settings };
+    };
+
+    for (const [site, url] of [['Spotify', SPOTIFY], ['YouTube', YOUTUBE]]) {
+      test(`turns on Slowed + Reverb on ${site} after a page without the effect reported itself`, async () => {
+        const harness = open(url);
+        await pageReports(harness, url, DEFAULT_SETTINGS);
+        // The report is still stored: in a tab without a record the popup
+        // turns the effect on by itself.
+        assert.deepEqual(harness.session.data['tabState:7'], {
+          origin: new URL(url).origin,
+          enabled: false,
+          settings: DEFAULT_SETTINGS
+        });
+
+        assert.deepEqual(await turnedOnWith(harness), SLOWED);
+      });
+    }
+
+    test('turns on Slowed + Reverb when Reset Defaults was the last change before the effect went off', async () => {
+      const harness = open(YOUTUBE);
+      await popupSends(harness, YOUTUBE, { ...DEFAULT_SETTINGS, speed: 0.65 }, true);
+      await popupSends(harness, YOUTUBE, DEFAULT_SETTINGS, true);
+      await popupSends(harness, YOUTUBE, DEFAULT_SETTINGS, false);
+      assert.deepEqual(await turnedOnWith(harness), SLOWED);
+    });
+
+    test('turns a preset that was turned off back on, also after the page has reported it', async () => {
+      const nightcore = { ...DEFAULT_SETTINGS, speed: 1.2 };
+      const harness = open(SPOTIFY);
+      await popupSends(harness, SPOTIFY, nightcore, true);
+      await popupSends(harness, SPOTIFY, nightcore, false);
+      await pageReports(harness, SPOTIFY, nightcore);
+      assert.deepEqual(await turnedOnWith(harness), nightcore);
+    });
+
+    test('turns settings with a single change back on', async () => {
+      for (const change of [{ speed: 0.99 }, { width: 160 }, { eqLow: 1 }]) {
+        const settings = { ...DEFAULT_SETTINGS, ...change };
+        const harness = open(YOUTUBE);
+        await popupSends(harness, YOUTUBE, settings, false);
+        assert.deepEqual(await turnedOnWith(harness), settings);
+      }
+    });
+  });
+
   test('does nothing when the content script reports a blocked page', async () => {
     const harness = setup({
       onTabMessage(_tabId, message) {

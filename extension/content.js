@@ -208,11 +208,11 @@
     .then((remembered) => {
       // A newer change from the popup wins over the remembered state.
       if (stateRevision !== restoreRevision) return;
+      // Kept with the effect off too: a later report from this page would
+      // otherwise store the defaults over them.
+      if (remembered) currentSettings = remembered.settings;
       const restored = Boolean(remembered?.enabled);
-      if (restored) {
-        currentSettings = remembered.settings;
-        effectEnabled = true;
-      }
+      if (restored) effectEnabled = true;
 
       return applyToEngine(true).then((state) => {
         // Reporting "off" here would overwrite the remembered state for the next reload.
