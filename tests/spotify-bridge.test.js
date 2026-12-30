@@ -312,7 +312,7 @@ async function openSpotifyPage(t, { engine = engineSource, manifestVersion = VER
   media.dispatchEvent(new window.Event('playing'));
   await new Promise((resolve) => setTimeout(resolve, 20));
   const send = (message) => dispatchRuntimeMessage(harness.events.runtimeMessage, message);
-  return { media, pageMessages, send };
+  return { media, pageMessages, reports: harness.calls.runtimeMessages, send };
 }
 
 describe('Spotify engine and bridge from one copy of the extension', () => {
@@ -325,6 +325,9 @@ describe('Spotify engine and bridge from one copy of the extension', () => {
 
     // The bridge brings back the effect it remembers for the tab.
     await waitFor(() => page.media.playbackRate === SETTINGS.speed);
+    // The engine reports the change a moment after making it, and the bridge
+    // answers with the last report it had.
+    await waitFor(() => page.reports.some(({ type, processingActive }) => type === 'CONTENT_STATE_CHANGED' && processingActive));
     const state = await page.send({ type: 'GET_STATE' });
     assert.equal(state.blocked, false);
     assert.equal(state.processingActive, true);
