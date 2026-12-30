@@ -20,7 +20,9 @@ const {
   dominantTone,
   maxSilentRunMs,
   measureWindow,
-  toneNear
+  toneAmplitudes,
+  toneNear,
+  windowed
 } = require('../e2e/audio-capture/metrics');
 const { root } = require('./helpers/load-script');
 
@@ -34,6 +36,24 @@ function sine(hz, amplitude, seconds = 1, rate = RATE) {
 
 function encode(samples) {
   return Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength).toString('base64');
+}
+
+// One tone's amplitude by itself (Goertzel, Hann window), written plainly: what
+// toneAmplitudes works out for four tones at a time.
+function amplitudeAlone(samples, hz) {
+  const coefficient = 2 * Math.cos((2 * Math.PI * hz) / RATE);
+  let previous = 0;
+  let beforePrevious = 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const weight = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (samples.length - 1));
+    const current = samples[i] * weight + coefficient * previous - beforePrevious;
+    beforePrevious = previous;
+    previous = current;
+    sum += weight;
+  }
+  const power = previous * previous + beforePrevious * beforePrevious - coefficient * previous * beforePrevious;
+  return (2 * Math.sqrt(Math.max(0, power))) / sum;
 }
 
 // Two page snapshots one second apart, as the trial's observer reports
@@ -102,6 +122,22 @@ describe('audio capture trial measurements', () => {
 
     const mixed = sine(528, 0.1).map((value, i) => value + tone[i]);
     assert.ok(Math.abs(dominantTone(mixed, RATE).hz - 352) < 0.2);
+  });
+
+  // Not nearly the same: a check's limits were set from readings made one
+  // tone at a time, so reading four together mustn't move any of them.
+  test('read four tones at a time exactly as one at a time', () => {
+    const samples = sine(440, 0.25, 0.2);
+    // A little of everything besides the tone, the same on every run.
+    let seed = 1;
+    for (let i = 0; i < samples.length; i++) {
+      seed = (seed * 16_807) % 2_147_483_647;
+      samples[i] += (seed / 2_147_483_647 - 0.5) * 0.1;
+    }
+    const shared = windowed(samples);
+    for (const four of [[40, 439.95, 440, 440.05], [616, 880, 1_234.5, 4_000], [440, 440, 440, 440]]) {
+      assert.deepEqual(toneAmplitudes(shared, RATE, four), four.map((hz) => amplitudeAlone(samples, hz)));
+    }
   });
 
   test('counts non-finite and clipped samples and finds silent stretches', () => {

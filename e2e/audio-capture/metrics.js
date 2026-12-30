@@ -37,24 +37,44 @@ function hann(length) {
   return window;
 }
 
-// The amplitude of the sine at `hz` in `samples` (Goertzel, Hann window).
-// A sine of amplitude A at exactly `hz` reads close to A.
-function toneAmplitude(samples, sampleRate, hz) {
-  const length = samples.length;
-  if (length < 2) return 0;
-  const window = hann(length);
-  const coefficient = 2 * Math.cos((2 * Math.PI * hz) / sampleRate);
-  let previous = 0;
-  let beforePrevious = 0;
-  let windowSum = 0;
-  for (let i = 0; i < length; i++) {
-    const current = samples[i] * window[i] + coefficient * previous - beforePrevious;
-    beforePrevious = previous;
-    previous = current;
-    windowSum += window[i];
+// `samples` under a Hann window, and the window's sum: what the readings of
+// tones in the same samples share.
+function windowed(samples) {
+  const window = hann(samples.length);
+  const values = new Float64Array(samples.length);
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    values[i] = samples[i] * window[i];
+    sum += window[i];
   }
-  const power = previous * previous + beforePrevious * beforePrevious - coefficient * previous * beforePrevious;
-  return (2 * Math.sqrt(Math.max(0, power))) / windowSum;
+  return { values, sum };
+}
+
+// The amplitudes of the sines at four frequencies in windowed samples
+// (Goertzel). A sine of amplitude A at exactly one of them reads close to A.
+// Each step waits for the one before it, so a processor works through four
+// frequencies side by side in about the time of one. Each is the same
+// arithmetic in the same order as on its own, so the readings are the same
+// to the last bit (tests/audio-metrics.test.js).
+function toneAmplitudes({ values, sum }, sampleRate, hz) {
+  const [c0, c1, c2, c3] = hz.map((each) => 2 * Math.cos((2 * Math.PI * each) / sampleRate));
+  // a is each tone's previous value, b the one before it.
+  let a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  let b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    const n0 = value + c0 * a0 - b0;
+    const n1 = value + c1 * a1 - b1;
+    const n2 = value + c2 * a2 - b2;
+    const n3 = value + c3 * a3 - b3;
+    b0 = a0; b1 = a1; b2 = a2; b3 = a3;
+    a0 = n0; a1 = n1; a2 = n2; a3 = n3;
+  }
+  const amplitude = (previous, beforePrevious, coefficient) => {
+    const power = previous * previous + beforePrevious * beforePrevious - coefficient * previous * beforePrevious;
+    return (2 * Math.sqrt(Math.max(0, power))) / sum;
+  };
+  return [amplitude(a0, b0, c0), amplitude(a1, b1, c1), amplitude(a2, b2, c2), amplitude(a3, b3, c3)];
 }
 
 function analysisSlice(samples, sampleRate) {
@@ -63,9 +83,17 @@ function analysisSlice(samples, sampleRate) {
 
 function scan(samples, sampleRate, low, high, step) {
   let best = { hz: low, amplitude: -1 };
-  for (let hz = low; hz <= high; hz += step) {
-    const amplitude = toneAmplitude(samples, sampleRate, hz);
-    if (amplitude > best.amplitude) best = { hz, amplitude };
+  if (samples.length < 2) return { hz: low, amplitude: 0 };
+  const shared = windowed(samples);
+  const all = [];
+  for (let hz = low; hz <= high; hz += step) all.push(hz);
+  for (let i = 0; i < all.length; i += 4) {
+    // The last four may be padded with a frequency already in them, which
+    // can't beat itself.
+    const four = [0, 1, 2, 3].map((k) => all[i + k] ?? all[i]);
+    toneAmplitudes(shared, sampleRate, four).forEach((amplitude, k) => {
+      if (amplitude > best.amplitude) best = { hz: four[k], amplitude };
+    });
   }
   return best;
 }
@@ -891,6 +919,32 @@ function hannPhaseOf(samples, from, length, omega) {
   return Math.atan2(im, re);
 }
 
+// The cosine and sine of `omega` (radians per sample) times each sample's
+// number, for at least `length` samples. The windows a phase is read in
+// overlap, and every recording holds the same few tones, so each value is
+// worked out once and kept. Only the tones used last are kept: a second of
+// one takes 768 KB at 48 kHz.
+const waves = new Map();
+const KEPT_WAVES = 8;
+function wave(omega, length) {
+  let kept = waves.get(omega);
+  waves.delete(omega);
+  if (!kept || kept.cos.length < length) {
+    // With room to spare, so windows further on don't each start it again.
+    const size = Math.ceil(length * 1.5);
+    const cos = new Float64Array(size);
+    const sin = new Float64Array(size);
+    for (let n = 0; n < size; n++) {
+      cos[n] = Math.cos(omega * n);
+      sin[n] = Math.sin(omega * n);
+    }
+    kept = { cos, sin };
+  }
+  waves.set(omega, kept);
+  if (waves.size > KEPT_WAVES) waves.delete(waves.keys().next().value);
+  return kept;
+}
+
 // The phase of the first of the tones at `omegas` in `length` samples from
 // `from`: a least-squares fit of all of them at once, each sample weighted
 // by a Hann window as in hannPhaseOf, so the others don't leak into it.
@@ -898,16 +952,20 @@ function jointPhaseOf(samples, from, length, omegas) {
   const size = omegas.length * 2;
   const matrix = Array.from({ length: size }, () => new Float64Array(size + 1));
   const basis = new Float64Array(size);
+  const window = hann(length);
+  const waves = omegas.map((omega) => wave(omega, from + length));
   for (let i = 0; i < length; i++) {
     const n = from + i;
-    const weight = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (length - 1));
-    omegas.forEach((omega, k) => {
-      basis[2 * k] = Math.cos(omega * n);
-      basis[2 * k + 1] = Math.sin(omega * n);
-    });
+    const weight = window[i];
+    for (let k = 0; k < waves.length; k++) {
+      basis[2 * k] = waves[k].cos[n];
+      basis[2 * k + 1] = waves[k].sin[n];
+    }
     for (let row = 0; row < size; row++) {
-      for (let column = 0; column < size; column++) matrix[row][column] += weight * basis[row] * basis[column];
-      matrix[row][size] += weight * basis[row] * samples[n];
+      const weighted = weight * basis[row];
+      const sums = matrix[row];
+      for (let column = 0; column < size; column++) sums[column] += weighted * basis[column];
+      sums[size] += weighted * samples[n];
     }
   }
   // Gaussian elimination with partial pivoting.
@@ -1139,6 +1197,7 @@ module.exports = {
   soundWallMs,
   unreadEvents,
   spanHealth,
-  toneAmplitude,
-  toneNear
+  toneAmplitudes,
+  toneNear,
+  windowed
 };
