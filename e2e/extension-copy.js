@@ -51,15 +51,16 @@ function fixtureHtml() {
 }
 
 // `/held` is the same page, still loading: its start is sent at once, and the
-// rest when letGo() is called.
+// rest when letGo() is called. `/silent` is held back whole: the server has
+// answered, but none of the page has come.
 async function startFixtureServer() {
   const html = fixtureHtml();
-  const bodyAt = html.indexOf('<h1>');
-  const held = new Set();
+  const sentAtOnce = { '/': html.length, '/held': html.indexOf('<h1>'), '/silent': 0 };
+  const held = new Map();
   const server = http.createServer((request, response) => {
     const pathname = requestPathname(request, response, 'http://127.0.0.1');
     if (pathname === null) return;
-    if (pathname !== '/' && pathname !== '/held') {
+    if (!Object.hasOwn(sentAtOnce, pathname)) {
       response.writeHead(404).end();
       return;
     }
@@ -72,8 +73,10 @@ async function startFixtureServer() {
       response.end(html);
       return;
     }
-    response.write(html.slice(0, bodyAt));
-    held.add(response);
+    response.flushHeaders();
+    const sent = sentAtOnce[pathname];
+    if (sent > 0) response.write(html.slice(0, sent));
+    held.set(response, html.slice(sent));
     response.once('close', () => held.delete(response));
   });
 
@@ -88,7 +91,7 @@ async function startFixtureServer() {
   return {
     url: `http://127.0.0.1:${address.port}/`,
     letGo() {
-      for (const response of held) response.end(html.slice(bodyAt));
+      for (const [response, rest] of held) response.end(rest);
       held.clear();
     },
     async close() {

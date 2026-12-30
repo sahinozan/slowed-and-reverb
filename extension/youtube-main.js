@@ -841,7 +841,9 @@
     if (started) return;
     started = true;
 
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    // The document and not its root element: a page that has only begun to
+    // load may not have that yet when Firefox runs this.
+    observer.observe(document, { childList: true, subtree: true });
 
     // YouTube changes routes without replacing the document.
     document.addEventListener('yt-navigate-finish', () => {

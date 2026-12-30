@@ -252,6 +252,7 @@ async function createContentHarness(options = {}) {
   window.console.warn = (...args) => warnings.push(args);
 
   if (options.withoutBody) window.document.body.remove();
+  if (options.withoutRoot) window.document.documentElement.remove();
 
   const media = window.document.getElementById('media');
   if (media) {

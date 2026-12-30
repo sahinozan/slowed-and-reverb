@@ -832,6 +832,25 @@ describe('background service worker', () => {
     assert.deepEqual({ ...recalled.settings }, settings);
   });
 
+  // The browser otherwise holds the scripts back until the page has nearly
+  // loaded, and a shortcut would do nothing until then.
+  test('puts the scripts into the page at once, also while it loads', async () => {
+    const harness = setup({
+      async onTabMessage(_tabId, message) {
+        if (harness.calls.executeScript.length === 0) throw new Error('Receiving end does not exist.');
+        return message.type === 'GET_STATE'
+          ? { enabled: false, settings: DEFAULT_SETTINGS, blocked: false, live: false }
+          : { success: true };
+      }
+    });
+
+    await harness.events.command.emit('toggle-slowed-reverb');
+    assert.equal(updates(harness.calls).at(-1).message.settings.speed, 0.8);
+    const { executeScript } = harness.calls;
+    assert.deepEqual(executeScript.map(({ files }) => files).slice(0, 2), [['youtube-main.js'], ['settings.js', 'content.js']]);
+    assert.ok(executeScript.every(({ injectImmediately }) => injectImmediately === true));
+  });
+
   test('updates the icon across tab loading and activation', async () => {
     const harness = setup({
       session: {

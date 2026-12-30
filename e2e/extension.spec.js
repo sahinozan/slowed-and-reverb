@@ -297,16 +297,53 @@ test('shows in the open popup what a shortcut did', async ({ extension }) => {
   await expect(popup.locator('#reverb-slider')).toHaveValue('0');
 });
 
-// A page that is still loading hasn't stopped responding: the scripts the
-// popup puts into it wait for it to load. The popup says so when it has
-// waited five seconds, and counts on the browser ending that wait once the
-// page has loaded (issue #183).
-test('says that a page is still loading, and shows the tab once it has loaded', async ({ extension }) => {
-  const url = `${extension.fixtureUrl}held?loading`;
+async function openHeldPage(extension, path) {
+  const url = `${extension.fixtureUrl}${path}`;
   const page = await extension.context.newPage();
   const loaded = page.goto(url);
   await page.waitForURL(url, { waitUntil: 'commit' });
   const tab = await fixtureTab(extension.serviceWorker, url);
+  return { page, loaded, tab };
+}
+
+// The scripts go into a page while it loads, so the popup can be used right
+// away, and what is chosen there is what the player gets when it comes.
+for (const [name, closes] of [
+  ['with the popup left open', false],
+  ['with the popup closed before the page has loaded', true]
+]) {
+  test(`can be used while a page is still loading, ${name}`, async ({ extension }) => {
+    const { page, loaded, tab } = await openHeldPage(extension, `held?usable-${closes}`);
+    const popup = await openPopupPage(extension, tab.id);
+    const speed = popup.getByRole('spinbutton', { name: 'Exact speed' });
+    const notice = popup.locator('#blocked-banner');
+    await expect(popup.locator('#power-toggle')).toBeChecked();
+    await expect(speed).toHaveValue('0.80');
+    await expect(notice).toContainText('This page is still loading.');
+
+    await popup.getByRole('button', { name: 'Faster by 0.01x' }).click();
+    await expect(speed).toHaveValue('0.81');
+    // The tab has the change once the background script has kept it.
+    await expect
+      .poll(() => extension.serviceWorker.evaluate(async (id) => (await recallTabState(id, (await chrome.tabs.get(id)).url))?.settings.speed, tab.id))
+      .toBe(0.81);
+    expect(await page.evaluate(() => [document.readyState, document.getElementById('player')])).toEqual(['loading', null]);
+
+    if (closes) await popup.close();
+    extension.letHeldPagesLoad();
+    await loaded;
+    await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.81);
+    if (!closes) await expect(notice).toBeHidden();
+  });
+}
+
+// A page that is still loading hasn't stopped responding. The scripts the
+// popup puts into it wait until there is some of it, which can take longer
+// than the five seconds the popup waits. It then says that the page is
+// loading, and counts on the browser ending the scripts' wait once the page
+// has come (issue #183).
+test('says that a page is still loading, and shows the tab once it has loaded', async ({ extension }) => {
+  const { page, loaded, tab } = await openHeldPage(extension, 'silent?loading');
 
   const popup = await openPopupPage(extension, tab.id);
   await expect(popup.locator('#blocked-banner-text')).toHaveText('This page is still loading.', { timeout: 10_000 });

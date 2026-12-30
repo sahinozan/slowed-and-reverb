@@ -202,9 +202,10 @@ async function setTabIcon(tabId, enabled) {
 async function ensureContentScript(tabId) {
   try {
     // The audio engine goes into the page's world first, so it is listening
-    // when content.js starts.
-    await api.scripting.executeScript({ target: { tabId }, files: ['youtube-main.js'], world: 'MAIN' });
-    await api.scripting.executeScript({ target: { tabId }, files: ['settings.js', 'content.js'] });
+    // when content.js starts. Without injectImmediately the browser would
+    // hold both back until a page that is still loading has nearly loaded.
+    await api.scripting.executeScript({ target: { tabId }, files: ['youtube-main.js'], world: 'MAIN', injectImmediately: true });
+    await api.scripting.executeScript({ target: { tabId }, files: ['settings.js', 'content.js'], injectImmediately: true });
     return true;
   } catch {
     return false;

@@ -187,6 +187,15 @@ const STATES = [
     controls: BASIC_CONTROLS
   },
   {
+    title: 'a page still loading, with no player yet',
+    mock: { theme: 'midnight', settings: SLOWED, loading: true, tab: { pending: true, playerDetected: false } },
+    shows: async (page) => {
+      await expectBanner(page, 'This page is still loading.');
+      await expect(page.locator('#power-toggle')).toBeEnabled();
+    },
+    controls: BASIC_CONTROLS
+  },
+  {
     title: 'waiting for a song on the Advanced tab with the pitch warning',
     mock: { settings: { ...SLOWED, keepPitch: true }, tab: { pending: true, playerDetected: false } },
     open: clickTab('#effect-tab-advanced'),

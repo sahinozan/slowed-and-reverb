@@ -1042,4 +1042,28 @@ describe('content script audio processing', () => {
     assert.equal(harness.runtimeMessage.listeners.length, 1);
     assert.equal(harness.context, undefined);
   });
+
+  // Firefox puts the scripts into a page as soon as its first bytes are
+  // there, which can be before it has any element.
+  test('finds the player of a page that had no root element yet', async (t) => {
+    const harness = await createContentHarness({ withMedia: false, withoutRoot: true });
+    t.after(() => close(harness));
+    const { document } = harness.window;
+    assert.ok(document.documentElement === null);
+    const initial = await harness.dispatch({ type: 'UPDATE_AUDIO', settings: SETTINGS, enabled: true });
+    assert.equal(initial.pending, true);
+
+    const root = document.createElement('html');
+    root.innerHTML = '<body><audio></audio></body>';
+    const media = root.querySelector('audio');
+    Object.defineProperties(media, {
+      duration: { configurable: true, value: 120 },
+      mediaKeys: { configurable: true, value: null },
+      readyState: { configurable: true, value: 2 }
+    });
+    media.playbackRate = 1;
+    document.appendChild(root);
+    await waitFor(() => media.playbackRate === SETTINGS.speed);
+    assert.equal((await harness.dispatch({ type: 'GET_STATE' })).processingActive, true);
+  });
 });

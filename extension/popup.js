@@ -119,7 +119,8 @@ async function recallTabState(tabId, url) {
 // each when it acts on what it has found: a look that is still the newest
 // (showActiveTab), and the sending of a change (sendUnsentApplies). Asking
 // the browser for the active tab doesn't, so an answer that comes late, to
-// a look that has been given up, changes nothing.
+// a look that has been given up, changes nothing. In between, only its
+// `status` is kept up to date (handleTabStatus).
 let lastActiveTab = null;
 
 // The background script makes a tab's changes one after another, the
@@ -140,9 +141,10 @@ async function getActiveTab() {
 async function ensureContentScript(tabId) {
   try {
     // The audio engine goes into the page's world first, so it is listening
-    // when content.js starts.
-    await api.scripting.executeScript({ target: { tabId }, files: ['youtube-main.js'], world: 'MAIN' });
-    await api.scripting.executeScript({ target: { tabId }, files: ['settings.js', 'content.js'] });
+    // when content.js starts. Without injectImmediately the browser would
+    // hold both back until a page that is still loading has nearly loaded.
+    await api.scripting.executeScript({ target: { tabId }, files: ['youtube-main.js'], world: 'MAIN', injectImmediately: true });
+    await api.scripting.executeScript({ target: { tabId }, files: ['settings.js', 'content.js'], injectImmediately: true });
     return true;
   } catch {
     return false;
@@ -344,8 +346,9 @@ const TAB_SLOW_MS = 300;
 // a page that is well each takes a small part of a second; the page's
 // engine is given two seconds for its answer (ENGINE_TIMEOUT_MS in
 // content.js). A page that is still loading can take longer, since the
-// scripts wait for it: the popup then says that the page is loading, and
-// shows the tab by itself once the page has loaded.
+// scripts wait for the first of its HTML and for whatever keeps it busy:
+// the popup then says that the page is loading, and shows the tab by itself
+// once the page answers.
 const TAB_GIVE_UP_MS = 5000;
 // What a held part's controls report is dropped before their own listeners
 // hear it. `inert` already keeps new clicks and keys away from them, but not
@@ -412,6 +415,8 @@ let endTabLook = null;
 // reload shows the tab; nothing else starts one before that.
 let tabReloads = 0;
 let processingPending = false;
+// Whether the controls are off because the page is still loading.
+let blockedByLoading = false;
 let tabReports = 0;
 let reloadReason = 'unsupported';
 
@@ -457,9 +462,9 @@ function showProcessingStatus(state) {
 
   if (state?.pending) {
     processingPending = true;
-    els.blockedBannerText.textContent = state.playerDetected
-      ? BLOCKED_TEXT.loadingPlayer
-      : BLOCKED_TEXT.noPlayer;
+    // A page that is still loading may have its player still to come.
+    const noPlayer = tabLoading() ? BLOCKED_TEXT.loadingPage : BLOCKED_TEXT.noPlayer;
+    els.blockedBannerText.textContent = state.playerDetected ? BLOCKED_TEXT.loadingPlayer : noPlayer;
     els.blockedBanner.hidden = false;
     return;
   }
@@ -467,10 +472,18 @@ function showProcessingStatus(state) {
   els.blockedBanner.hidden = true;
 }
 
+// Resolves with whether the tab answered, and nothing keeps the effect off.
 async function recheckProcessingStatus(tabId) {
   const state = await api.tabs.sendMessage(tabId, { type: 'GET_STATE' }).catch(() => null);
-  if (!state || state.blocked || !processingPending || blocked) return;
+  if (!state || state.blocked) return false;
+  if (!processingPending || blocked) return true;
   showProcessingStatus(state);
+  // The player has come since the popup looked, and can be a live stream.
+  if (state.live && !liveBlocked) {
+    setLiveState(true);
+    updateCurrentPresetBar();
+  }
+  return true;
 }
 
 // The tab reports when its effect starts, which is often after the popup
@@ -484,6 +497,26 @@ async function handleTabReport(message, sender) {
 
   const tab = await getActiveTab();
   if (tab?.id === sender.tab.id) await recheckProcessingStatus(tab.id);
+}
+
+// Whether the tab was still loading its page when the browser last said.
+function tabLoading() {
+  return lastActiveTab?.status === 'loading';
+}
+
+// What the popup says of a page that is still loading holds only until it
+// has loaded. Then a page without a player is one to play a song on, and a
+// page that couldn't be reached is looked at again. So is a page that has
+// taken the place of the one the popup asked, where nothing answers yet.
+async function handleTabStatus(tabId, { status }) {
+  if (!status || tabId !== lastActiveTab?.id) return;
+  lastActiveTab.status = status;
+  if (status !== 'complete') return;
+
+  const lookAgain = blocked
+    ? blockedByLoading
+    : processingPending && !(await recheckProcessingStatus(tabId));
+  if (lookAgain) await syncWithActiveTab();
 }
 
 // A report can arrive while the tab's answer is still on its way to the
@@ -1055,6 +1088,10 @@ function setBlocked(isBlocked, reason) {
   // reload panel names it.
   if (reason === 'outdated' && tabOnSpotify) reason = 'outdatedSpotify';
   if (reason === 'notResponding' && tabOnSpotify) reason = 'notRespondingSpotify';
+  // A page that is still loading can be too busy to answer, or be replaced
+  // by another as the scripts go in. A reload would only start it over.
+  if (reason === 'unsupported' && tabLoading()) reason = 'loadingPage';
+  blockedByLoading = isBlocked && reason === 'loadingPage';
 
   if (isBlocked) {
     els.blockedBannerText.textContent = BLOCKED_TEXT[reason] ?? BLOCKED_TEXT.drm;
@@ -1436,6 +1473,9 @@ function bindControls() {
     handleTabReport(message, sender);
     handleShortcutReport(message, sender);
   });
+  api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    handleTabStatus(tabId, changeInfo).catch(() => {});
+  });
 
   // Reset only the settings, so a song that is playing with the effect on
   // keeps it on and the next slider change is heard straight away.
@@ -1604,16 +1644,16 @@ function forgetTabLook() {
 }
 
 // Says why a look's time ran out. A page that is still loading hasn't
-// stopped responding: the scripts a look puts into it wait for it to load,
-// and a reload would only start the loading again. So the popup says that
-// the page is loading, and offers no reload.
+// stopped responding: its HTML may not have begun to come, which the
+// scripts a look puts into it wait for, or it is busy, and a reload would
+// only start the loading again. So the popup says that the page is loading,
+// and offers no reload.
 //
-// The browser is asked which it is once, now, with the controls still held,
-// and nothing follows the tab's loading afterward. The notice goes as it
-// would anyway: when the look is answered after all, which a loading page
-// does once it has loaded or has been replaced by another, or when a
-// shortcut or the reload button starts a new look. `view` is what `tabLook`
-// was left at; if something has looked since, nothing is shown.
+// The browser is asked which it is once, now, with the controls still held.
+// The notice goes when the look is answered after all, when the page has
+// loaded (handleTabStatus), or when a shortcut or the reload button starts
+// a new look. `view` is what `tabLook` was left at; if something has looked
+// since, nothing is shown.
 async function showTabNotAnswering(view) {
   const loading = await tabIsLoading();
   if (view !== tabLook) return;
