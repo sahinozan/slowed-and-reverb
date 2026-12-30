@@ -50,8 +50,8 @@ MOZ_LOG=timestamp,MediaDecoder:5,AudioSink:4 MOZ_LOG_FILE=media.log node e2e/aud
 ## In CI, and the evidence
 
 `.github/workflows/audio-capture-trial.yml` ("Audio suites") runs for pull
-requests that change what the suites load, and twice a night on `main` for
-[BASELINE.md](BASELINE.md). Each browser's job starts a PulseAudio null
+requests that change what the suites load, twice a week on `main`, and when
+started by hand for [BASELINE.md](BASELINE.md). Each browser's job starts a PulseAudio null
 sink, runs the suite, then the trial, and uploads the evidence whatever
 happened (`tests/audio-workflow.test.js` checks its deadlines). Runs on
 `main` can install a Firefox release from Mozilla's archive, checked

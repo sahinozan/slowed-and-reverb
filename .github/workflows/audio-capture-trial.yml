@@ -44,12 +44,14 @@ on:
       - 'scripts/ci-package-downloads.sh'
       - 'scripts/ci-install-firefox.sh'
       - 'scripts/firefox-release.js'
-  # Two runs on main each night for the baseline (BASELINE.md), the first
-  # on Firefox's current release, the second on the one before. The times
-  # are UTC, off the hour, when GitHub's schedule is least crowded.
+  # Two runs on main each week, on Monday with Firefox's current release and
+  # on Thursday with the one before, so a new browser or runner that breaks
+  # the suites is seen. The baseline's own runs are started by hand
+  # (BASELINE.md). The time is UTC, off the hour, when GitHub's schedule is
+  # least crowded.
   schedule:
-    - cron: '17 1 * * *'
-    - cron: '17 3 * * *'
+    - cron: '17 1 * * 1'
+    - cron: '17 1 * * 4'
   workflow_dispatch:
     inputs:
       firefox:
@@ -67,15 +69,15 @@ permissions:
 
 # What the Firefox job asks scripts/firefox-release.js for.
 env:
-  FIREFOX_ASKED: ${{ github.event_name == 'schedule' && (github.event.schedule == '17 1 * * *' && 'current' || 'previous') || inputs.firefox }}
+  FIREFOX_ASKED: ${{ github.event_name == 'schedule' && (github.event.schedule == '17 1 * * 1' && 'current' || 'previous') || inputs.firefox }}
 
 # A new commit on a pull request stops the run on the commit it replaces: only
 # runs on a pull request's final commit count. Runs started by hand, such as
-# the baseline's, are never stopped; a newer one waits for them. The nightly
+# the baseline's, are never stopped; a newer one waits for them. The weekly
 # runs have a group of their own, so one never replaces a run started by
 # hand that is waiting (GitHub keeps one waiting run per group).
 concurrency:
-  group: audio-capture-trial-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.ref }}
+  group: audio-capture-trial-${{ github.event_name == 'schedule' && 'weekly' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -179,7 +181,7 @@ jobs:
           echo 'ready=true' >> "$GITHUB_OUTPUT"
 
       # Which Firefox this run is for: the one a run started by hand asks
-      # for, Mozilla's current or previous release for the nightly runs, or
+      # for, Mozilla's current or previous release for the weekly runs, or
       # the runner's own. The choice is kept with the evidence. If it fails,
       # nothing runs: the suite needs every step before it to succeed, and
       # the trial asks that this one didn't fail.
@@ -243,7 +245,7 @@ jobs:
 
       # Whatever happened before, even a cancelled run, keeps what it has.
       # A pull request's evidence is kept for 14 days, the baseline's (runs
-      # started by hand or nightly) for 90, so it can be recorded later.
+      # started by hand or weekly) for 90, so it can be recorded later.
       - name: Upload the evidence
         if: ${{ always() }}
         timeout-minutes: 5

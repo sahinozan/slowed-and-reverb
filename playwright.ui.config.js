@@ -39,7 +39,9 @@ module.exports = defineConfig({
   testDir: './e2e/ui',
   testMatch: '*.spec.js',
   fullyParallel: false,
-  workers: 1,
+  // Two test files at a time, each in a browser of its own. The tests share
+  // nothing: a file's website and popup are served on a port of their own.
+  workers: 2,
   forbidOnly: Boolean(process.env.CI),
   // As in playwright.config.js: a test that passes only on its retry fails.
   retries: process.env.CI ? 1 : 0,

@@ -4,7 +4,7 @@
 // every step of each browser's job has a deadline, that the deadlines leave
 // time to upload the evidence whichever step runs out of time, judged by
 // GitHub's rules for which steps run after a failure, that each job runs
-// its browser's suite and then its trial, that the nightly runs ask for the
+// its browser's suite and then its trial, that the weekly runs ask for the
 // Firefox releases BASELINE.md needs, that the workflow runs for a change to
 // any file the audio suites load, that its paths are the ones checks.json
 // gives the hosted audio suites, and that the suites never open the popup,
@@ -377,7 +377,7 @@ describe('the audio workflow', () => {
     assert.ok(Number.isNaN(unbounded[0].minutes));
   });
 
-  test('runs twice each night, first on Firefox\'s current release, then on the one before', () => {
+  test('runs twice each week, first on Firefox\'s current release, then on the one before', () => {
     const crons = [...workflow.matchAll(/^ {4}- cron: '([^']+)'$/gm)].map((match) => match[1]);
     assert.equal(crons.length, 2);
     const asked = /^ {2}FIREFOX_ASKED: (.*)$/m.exec(workflow)?.[1];
@@ -387,14 +387,16 @@ describe('the audio workflow', () => {
     );
     // On the same day in Berlin, in summer time as in winter: a run's day
     // is when its Chromium suite started there (BASELINE.md).
-    for (const cron of crons) {
+    const days = crons.map((cron) => {
       const [minute, hour, ...rest] = cron.split(' ');
-      assert.deepEqual(rest, ['*', '*', '*']);
+      assert.deepEqual(rest.slice(0, 2), ['*', '*']);
       assert.ok(Number(minute) % 60 !== 0, `${cron} starts on the hour`);
       assert.ok(Number(hour) + 2 < 24, `${cron} can fall on the next day in Berlin`);
-    }
-    // A nightly run never replaces a waiting run started by hand.
-    assert.match(workflow, /group: audio-capture-trial-\$\{\{ github\.event_name == 'schedule' && 'nightly' \|\| /);
+      return rest[2];
+    });
+    assert.deepEqual(days, ['1', '4']);
+    // A weekly run never replaces a waiting run started by hand.
+    assert.match(workflow, /group: audio-capture-trial-\$\{\{ github\.event_name == 'schedule' && 'weekly' \|\| /);
     assert.match(workflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   });
 
