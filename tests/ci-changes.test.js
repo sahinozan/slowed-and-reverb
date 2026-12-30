@@ -228,7 +228,7 @@ describe('a change to package.json or package-lock.json', () => {
 
   test('any change to a package they load, or to one those install, does', () => {
     // Every package that can reach them is found by changing each in turn.
-    const edit = (key) => ({ lockfile }) => (lockfile.packages[key].integrity = 'sha512-other');
+    const edit = (key) => ({ lockfile }) => (lockfile.packages[key].version = '99.0.0');
     const found = Object.keys(base.lockfile.packages).filter((key) => key !== '' && reaches(edit(key)));
     for (const name of [...LOADED, 'playwright', 'playwright-core', 'chromium-bidi', 'ws']) assert.ok(found.includes(TOP + name), name);
     for (const name of ['eslint', 'jsdom', 'web-ext', 'adm-zip']) assert.ok(!found.includes(TOP + name), name);
@@ -244,35 +244,29 @@ describe('a change to package.json or package-lock.json', () => {
     assert.equal(reaches(both((entry) => (entry.devDependencies = renamed(entry.devDependencies)))), true);
   });
 
-  test('a package that moves to where they find it does', () => {
-    // ws loads bufferutil when it is installed, though nothing installs it
-    // for ws. A tool's own copy is out of its sight; one further up isn't.
-    const nested = ({ lockfile }) => (lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`] = added());
+  test('one of a name they could load does wherever it is, new or gone', () => {
+    // ws loads bufferutil when it is installed, though nothing installs it.
     assert.equal(base.lockfile.packages[`${TOP}bufferutil`], undefined);
-    assert.equal(reaches(nested), false);
-    const hoisted = ({ lockfile }) => {
-      delete lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`];
-      lockfile.packages[`${TOP}bufferutil`] = added();
-    };
-    assert.equal(reaches(hoisted, nested), true);
+    for (const key of ['bufferutil', 'web-ext/node_modules/bufferutil', 'puppeteer-core/node_modules/ws', 'jsdom/node_modules/ws']) {
+      const add = ({ lockfile }) => (lockfile.packages[TOP + key] = added());
+      assert.equal(reaches(add), true, key);
+      assert.equal(reaches(({ lockfile }) => delete lockfile.packages[TOP + key], add), true, `${key} gone`);
+    }
+    // However ws names it.
+    for (const list of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+      const named = ({ lockfile }) => (lockfile.packages[`${TOP}ws`][list] = { eslint: '*' });
+      assert.equal(reaches(({ lockfile }) => (lockfile.packages[`${TOP}eslint`].version = '99.0.0'), named), true, list);
+    }
   });
 
-  test("a second copy of a package they load does, but a tool's own doesn't", () => {
-    const copy = (owner, name) => ({ lockfile }) => {
-      lockfile.packages[`${TOP}${owner}/node_modules/${name}`] = added();
-    };
-    assert.equal(reaches(copy('puppeteer-core', 'ws')), true);
-    assert.equal(reaches(copy('playwright', 'playwright-core')), true);
-    // One a package further in finds before the one it has now.
-    assert.equal(reaches(copy('@puppeteer/browsers/node_modules/yargs', 'y18n')), true);
-    assert.equal(reaches(copy('jsdom', 'ws')), false);
-  });
-
-  test('a tool that can break the install, or replace a command they run, does', () => {
+  test("of a tool, only what an update changes doesn't", () => {
     const tool = (entry, key = 'brand-new') => ({ lockfile }) => (lockfile.packages[TOP + key] = added(entry));
-    assert.equal(reaches(tool({})), false);
-    for (const entry of [{ os: ['darwin'] }, { cpu: ['arm64'] }, { libc: ['musl'] }, { hasInstallScript: true }]) {
-      for (const key of ['brand-new', 'web-ext/node_modules/brand-new']) assert.equal(reaches(tool(entry, key)), true, `${key} ${JSON.stringify(entry)}`);
+    for (const key of ['brand-new', 'web-ext/node_modules/brand-new']) {
+      assert.equal(reaches(tool({ engines: { node: '>=99' }, dependencies: { a: '1.0.0' } }, key)), false, key);
+      // What can stop the install, or npm may add one day.
+      for (const entry of [{ os: ['darwin'] }, { cpu: ['arm64'] }, { libc: ['musl'] }, { hasInstallScript: true }, { link: true }, { somethingNew: 1 }]) {
+        assert.equal(reaches(tool(entry, key)), true, `${key} ${JSON.stringify(entry)}`);
+      }
     }
     // Only a package at the top puts its commands where npm run looks.
     assert.equal(reaches(tool({ bin: { node: 'bin/node' } })), true);
@@ -303,7 +297,6 @@ describe('a change to package.json or package-lock.json', () => {
       (files) => (files.lockfile.lockfileVersion = 4),
       (files) => delete files.lockfile.packages,
       (files) => delete files.lockfile.packages[''],
-      (files) => delete files.lockfile.packages[`${TOP}playwright-core`],
       both((entry) => delete entry.devDependencies)
     ]) {
       const files = structuredClone(base);
@@ -333,7 +326,6 @@ describe('a change to package.json or package-lock.json', () => {
     const tool = (entry) => ({ lockfile }) => (lockfile.packages[`${TOP}brand-new`] = added(entry));
     assert.doesNotThrow(() => from(tool()));
     for (const entry of [
-      { link: true },
       { resolved: 'git+ssh://git@github.com/a/a.git#0123456789abcdef0123456789abcdef01234567' },
       { resolved: 'file:tests/a-1.0.0.tgz' },
       { resolved: 'https://example.com/a-1.0.0.tgz' },

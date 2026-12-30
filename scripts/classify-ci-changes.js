@@ -41,6 +41,13 @@ const PACKAGE_FILES = ['package.json', 'package-lock.json'];
 // The packages the suites' own files load. tests/checks-map.test.js keeps
 // these equal to what they really load.
 const LOADED = ['@playwright/test', 'puppeteer-core'];
+// What may change in the lockfile's entry for any other package, a tool's.
+// Whatever isn't here runs the suites: a script to run or a system to be on
+// when it is installed, and what npm may add one day.
+const TOOL_MAY_CHANGE = [
+  'version', 'resolved', 'integrity', 'dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta',
+  'dev', 'engines', 'license', 'funding', 'deprecated'
+];
 
 const WHO = ['ci', 'workflow', 'hand'];
 
@@ -153,32 +160,20 @@ function checksFor(map, file) {
   return Object.keys(map.checks).filter((name) => map.checks[name].by === 'ci');
 }
 
-// Where Node.js finds a package from another one's folder: that one's own
-// copy before one further up. Null when it isn't installed.
-function installedAt(installed, from, name) {
-  for (let folder = from; ; folder = folder.slice(0, Math.max(0, folder.lastIndexOf('node_modules/') - 1))) {
-    const key = `${folder && `${folder}/`}node_modules/${name}`;
-    if (Object.hasOwn(installed, key)) return key;
-    if (folder === '') return null;
-  }
-}
-
-// The packages the suites load and all that those install, as the lockfile
-// has them. An optional one that isn't installed is passed over; a change
-// that installs it makes the two versions differ.
-function packagesLoaded(installed) {
-  const found = {};
-  const queue = LOADED.map((name) => ({ from: '', name, needed: true }));
-  for (const { from, name, needed } of queue) {
-    const key = installedAt(installed, from, name);
-    if (key === null && needed) throw new Error(`package-lock.json doesn't have ${name}`);
-    if (key === null || Object.hasOwn(found, key)) continue;
-    found[key] = installed[key];
-    for (const list of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
-      for (const next of Object.keys(installed[key][list] ?? {})) queue.push({ from: key, name: next, needed: list === 'dependencies' });
+// The name of every package the suites could load: the two above, and any
+// that one of these names as a dependency, installed or not.
+function namesLoaded(entries) {
+  const names = new Set(LOADED);
+  // A Set also gives the names added while it is read.
+  for (const wanted of names) {
+    for (const { name, entry } of entries) {
+      if (name !== wanted) continue;
+      for (const list of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+        for (const next of Object.keys(entry[list] ?? {})) names.add(next);
+      }
     }
   }
-  return found;
+  return names;
 }
 
 // What package.json, or the lockfile's copy of it, says, but for the
@@ -187,29 +182,31 @@ function withoutToolVersions({ devDependencies, ...rest }) {
   return { ...rest, tools: Object.entries(devDependencies).map(([name, version]) => (LOADED.includes(name) ? `${name}@${version}` : name)) };
 }
 
-// The part of the package files a suite's result can depend on: all of it
-// but the versions of the other tools and the packages only those install.
-// It throws on files it can't read whole, or with a package from anywhere
-// but the npm registry.
+// The part of the package files the suites' results can depend on: all of
+// it but what an update to a tool may change. A package is a tool only when
+// the suites couldn't load any of its name, wherever it is installed. This
+// throws on files it can't read whole, or with a package from anywhere but
+// the npm registry.
 function partThatCounts({ manifest, lockfile }) {
   if (lockfile.lockfileVersion !== 3) throw new Error(`package-lock.json has lockfileVersion ${lockfile.lockfileVersion}, not 3`);
   const { packages, ...about } = lockfile;
   const { '': root, ...installed } = packages;
-  const entries = Object.entries(installed);
-  // What such a package brings can be out of sight here: npm lists the
-  // commands of a linked folder under the folder, not under node_modules.
-  const [elsewhere] = entries.find(([, { link, resolved }]) => link || !resolved?.startsWith('https://registry.npmjs.org/')) ?? [];
-  if (elsewhere !== undefined) throw new Error(`${elsewhere} isn't from the npm registry`);
+  const entries = Object.entries(installed).map(([key, entry]) => ({ key, name: key.split('node_modules/').pop(), entry }));
+  const elsewhere = entries.find(({ entry }) => !entry.resolved?.startsWith('https://registry.npmjs.org/'));
+  if (elsewhere) throw new Error(`${elsewhere.key} isn't from the npm registry`);
+  const names = namesLoaded(entries);
+  const counts = ({ key, name, entry }) => {
+    if (names.has(name)) return entry;
+    // Only the commands of a package at the top are where npm run looks
+    // first, and could replace node or playwright there.
+    const nested = key !== `node_modules/${name}`;
+    return Object.fromEntries(Object.entries(entry).filter(([field]) => !TOOL_MAY_CHANGE.includes(field) && !(field === 'bin' && nested)));
+  };
   return {
     manifest: withoutToolVersions(manifest),
     lockfile: { ...about, root: withoutToolVersions(root) },
-    loaded: packagesLoaded(installed),
-    // Any package can break the install itself, with a script it runs then
-    // or by not being for the system a job is on.
-    limited: entries.filter(([, { os, cpu, libc, hasInstallScript }]) => os || cpu || libc || hasInstallScript),
-    // npm run looks for a command in node_modules/.bin first, so a tool that
-    // brings one named node or playwright would replace what the suites use.
-    commands: entries.filter(([key, { bin }]) => bin && key.lastIndexOf('node_modules/') === 0).map(([key, { bin }]) => [key, Object.keys(bin)])
+    // One with nothing that counts may also come or go.
+    packages: entries.map((each) => [each.key, counts(each)]).filter(([, entry]) => Object.keys(entry).length > 0)
   };
 }
 

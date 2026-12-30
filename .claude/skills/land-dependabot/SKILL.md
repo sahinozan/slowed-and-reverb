@@ -21,7 +21,7 @@ Take one at a time: each merge changes `main` under the others.
    CI decides. The command sees only paths. CI also compares the lockfiles,
    and skips the browser tests and the audio suites for an update that
    doesn't reach what they load: `@playwright/test`, `puppeteer-core` and
-   what those install. When it can't tell, they run.
+   what those install. Anything else runs them.
 3. **Bring it up to date with `main`.** If it is behind, comment
    `@dependabot rebase` on it and wait for the new commit. The runs count
    only on the final commit.
@@ -50,7 +50,9 @@ Take one at a time: each merge changes `main` under the others.
    description become the commit message: make sure they still say what the
    final change is.
 8. **After the merge**, the next Dependabot pull request needs its own
-   rebase and runs.
+   rebase and runs. Suites that an update skipped still run on `main`: the
+   browser tests at once, the audio suites on the next Monday or Thursday.
+   If they fail there, look first at the updates merged since they passed.
 
 When a browser driver's version changes, the browsers it downloads change
 with it: `npx playwright install --no-shell chromium` before running the

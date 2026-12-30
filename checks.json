@@ -190,7 +190,7 @@
       "needs": ["repo", "extension", "ui", "site", "audio-hosted", "dependency-audit"]
     },
     {
-      "about": "Dependencies and the package commands. They can change any test's result. CI looks inside, though: a pull request that only updates tools the browser tests and the hosted audio suites never load skips both (scripts/classify-ci-changes.js). When it can't tell, as with a package from outside the npm registry, both run.",
+      "about": "Dependencies and the package commands. They can change any test's result. CI looks inside, though: a pull request that only updates tools the browser tests and the hosted audio suites never load skips both (scripts/classify-ci-changes.js). Anything else runs both, such as a new tool, or a package from outside the npm registry.",
       "paths": ["package-lock.json", "package.json"],
       "needs": ["repo", "extension", "ui", "site", "audio-hosted", "dependency-audit"]
     },
