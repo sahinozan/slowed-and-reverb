@@ -16,7 +16,6 @@ const ICONS = {
   off: { 16: 'assets/icon16-off.png', 48: 'assets/icon48-off.png', 128: 'assets/icon128-off.png' }
 };
 
-const RESTORABLE_URL = /^https?:\/\//i;
 const TAB_STATE_PREFIX = 'tabState:';
 const tabApplyQueues = new Map();
 // How many shortcuts have changed each tab since this script started. An
@@ -218,6 +217,27 @@ async function setTabIcon(tabId, enabled) {
   } catch {}
 }
 
+// Whether the icon says "on": the effect is on and not waiting for a song.
+function effectWorks(state) {
+  return Boolean(state?.enabled && (state.processingActive ?? true));
+}
+
+// What the extension's script in the tab's page says, or null when no page
+// with it is there.
+function askPage(tabId) {
+  return api.tabs.sendMessage(tabId, { type: 'GET_STATE' }).catch(() => null);
+}
+
+// Gives a tab the icon for "on". The browser takes a tab's icon away when the
+// tab goes to another page, but this one can still be on its way then, above
+// all in Chromium, which loads its files first, and it would stay on the next
+// page. So the page is asked once the icon is there, and the icon is taken
+// back when no page with the effect answers.
+async function showEffectOn(tabId) {
+  await setTabIcon(tabId, true);
+  if (!effectWorks(await askPage(tabId))) await setTabIcon(tabId, false);
+}
+
 async function ensureContentScript(tabId) {
   try {
     // The audio engine goes into the page's world first, so it is listening
@@ -391,8 +411,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     ) return;
     const youtubeOrigin = getYouTubePermissionOrigin(contentUrl);
     if (youtubeOrigin) youtubeTabs.set(senderTabId, youtubeOrigin);
-    const iconEnabled = Boolean(message.enabled && (message.processingActive ?? true));
-    setTabIcon(senderTabId, iconEnabled);
+    if (effectWorks(message)) showEffectOn(senderTabId);
+    else setTabIcon(senderTabId, false);
     rememberTabState(
       senderTabId,
       contentUrl,
@@ -559,27 +579,37 @@ function handleTabReplaced(addedTabId, removedTabId) {
   handleTabRemoved(removedTabId);
 }
 
-// Restores the effect after a page has loaded. Both browsers put a tab's icon
-// back to the manifest's, which is the one for "off", when it goes to a new
-// page, and keep it otherwise, also while another tab is in front. So the
-// icon is set only for a tab with the effect to restore.
+// Restores the effect in the page a tab has gone to. It does so as soon as the
+// tab is there, since a page goes on loading for as long as one picture is
+// missing, and looks again once the page has loaded, for a page that couldn't
+// take the scripts before.
+//
+// Both browsers put a tab's icon back to the manifest's, which is the one for
+// "off", when it goes to a new page, and keep it otherwise, also while another
+// tab is in front. So only the icon for "on" is set here. While the effect
+// waits for a song the icon stays off, and the page says when there is one
+// (CONTENT_STATE_CHANGED).
 async function handleTabUpdated(tabId, changeInfo, tab) {
   if (changeInfo.status === 'loading') {
     const trackedOrigin = youtubeTabs.get(tabId);
     if (trackedOrigin && trackedOrigin !== getYouTubePermissionOrigin(tab.url)) {
       youtubeTabs.delete(tabId);
     }
+    // Firefox says "loading" twice, first without an address, when the tab
+    // still shows the page it is about to leave.
+    if (filtersTabUpdates && !changeInfo.url) return;
+  } else if (changeInfo.status !== 'complete') {
     return;
   }
 
-  if (changeInfo.status !== 'complete' || !RESTORABLE_URL.test(tab.url ?? '')) return;
-
+  if (!(await rememberedTabs).get(tabId)) return;
   const remembered = await recallTabState(tabId, tab.url);
   if (!remembered?.enabled) return;
 
-  // Injection asks this worker for remembered state and restores it inside the page.
-  const state = await getTabState(tabId);
-  await setTabIcon(tabId, Boolean(state?.enabled));
+  // Without the scripts in the page nothing answers. Injection asks this
+  // worker for remembered state and restores it inside the page.
+  const state = (await askPage(tabId)) ?? (await getTabState(tabId));
+  if (effectWorks(state)) await showEffectOn(tabId);
 }
 
 // The browser starts this script for each event it listens to, in any tab of
@@ -596,7 +626,7 @@ api.tabs.onRemoved.addListener(handleTabRemoved);
 try {
   api.tabs.onUpdated.addListener(handleTabUpdated, {
     urls: [...Object.values(YOUTUBE_PERMISSION_ORIGINS), SPOTIFY_ORIGIN],
-    properties: ['status']
+    properties: ['status', 'url']
   });
 } catch {
   filtersTabUpdates = false;

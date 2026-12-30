@@ -499,6 +499,15 @@ test('listens to the tabs only for one that has the effect, and restores it afte
   await page.reload();
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
 
+  // One picture that never arrives, and the page never finishes loading.
+  await page.route('**/never.png', () => {});
+  await page.addInitScript(() => {
+    new Image().src = '/never.png';
+  });
+  await page.reload({ waitUntil: 'commit' });
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+  expect(await page.evaluate(() => document.readyState)).toBe('interactive');
+
   await popup.reload();
   await expect(popup.getByLabel('Toggle audio effects')).toBeChecked();
   await popup.locator('.header-power .switch-slider').click();

@@ -7,6 +7,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const { after, before, test } = require('node:test');
@@ -615,9 +616,13 @@ for (const [update, rollback] of UPDATES) {
 }
 
 // Firefox tells the background script only about pages of the supported sites
-// that the extension may read, as the script asks it to.
+// that the extension may read, as the script asks it to. The second reload has
+// a picture that never arrives, so that page never finishes loading.
 test('restores the effect after a reload in Firefox', async () => {
   assert.equal((await browser.installExtension(extensionDir)).id, EXTENSION_ID);
+  // It takes connections and never answers, and doesn't hold this test open.
+  const silent = net.createServer((socket) => socket.unref()).unref();
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
   const page = await openPlayingFixture('reloaded');
   await turnOn(page, 'youtube');
   await expectPlayback(page, 'youtube', true, 5_000);
@@ -625,6 +630,14 @@ test('restores the effect after a reload in Firefox', async () => {
   await page.reload();
   await startPlaying(page);
   await expectPlayback(page, 'youtube', true, 5_000);
+
+  await page.evaluateOnNewDocument((url) => {
+    new Image().src = url;
+  }, `http://127.0.0.1:${silent.address().port}/never.png`);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await startPlaying(page);
+  await expectPlayback(page, 'youtube', true, 5_000);
+  assert.equal(await page.evaluate(() => document.readyState), 'interactive');
 
   await browser.uninstallExtension(EXTENSION_ID);
   await page.close();

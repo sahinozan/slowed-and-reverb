@@ -32,9 +32,10 @@ one with the popup open is checked by hand. It opens the popup on a page that
 is still loading and checks that the popup says so after five seconds, with
 no reload offered, and shows the tab once the page has loaded. It checks that
 the extension listens to the tabs only while it remembers one, that the
-effect is back after a reload, and that Chromium itself clears a tab's icon
-on a new page. The popup there is a page in a tab, not the browser's popup
-window, so closing the real one is still checked by hand.
+effect is back after a reload, also in a page that never finishes loading,
+and that Chromium itself clears a tab's icon on a new page. The popup there is
+a page in a tab, not the browser's popup window, so closing the real one is
+still checked by hand.
 
 ## The extension in Firefox
 
@@ -43,14 +44,15 @@ puppeteer-core. It turns the effects on for the same fixture, turns the
 extension off through Firefox's add-on manager, and checks that each player
 is back to normal speed, captured once, and playing only through the
 unchanged path; it does the same again after turning the extension back on
-and removing it. It checks that the effect is back after a reload, and that
-Spotify's own speed resets cause no silent gaps. It also updates an earlier version with a YouTube page open, and with a
-Spotify page open before turning the extension off and on, and checks that
-each old engine stays off until the page is reloaded. It checks that a script
-injection waiting for a page that is still loading ends once the page has
-loaded or been replaced by another, which the popup's notice for a loading
-page counts on; the popup itself can't be opened in this test. It can't hear
-the audio.
+and removing it. It checks that the effect is back after a reload, also in a
+page that never finishes loading, and that Spotify's own speed resets cause
+no silent gaps. It also updates an earlier version with a YouTube page open,
+and with a Spotify page open before turning the extension off and on, and
+checks that each old engine stays off until the page is reloaded. It checks
+that a script injection waiting for a page that is still loading ends once
+the page has loaded or been replaced by another, which the popup's notice for
+a loading page counts on; the popup itself can't be opened in this test. It
+can't hear the audio.
 
 Before its tests it prints which Firefox it started, how long Firefox took to
 open its WebDriver BiDi port and what Firefox printed meanwhile; when Firefox
