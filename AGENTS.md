@@ -19,13 +19,14 @@ and `docs/checks.md` for commands and test coverage.
   only once both pass on the PR's final commit with the branch up to date with
   `main`: both jobs in the hosted Audio suites workflow (it isn't a required
   check, so verify by hand that neither was skipped or canceled) and the Mac
-  runs (`mac-audio-run` skill). Run audio suites one at a time with no other
-  browser tests, always ask the owner before running the Firefox audio suite on
-  Mac (it plays a tone through the Mac's sound output, which the owner sets),
-  keep and explain any failure with its evidence before rerunning, and never
-  treat them as a substitute for `listen`. New audible defects get a control in
-  `e2e/audio-capture/history.js` (or an offline test like
-  `e2e/ui/limiter.spec.js`).
+  runs (`mac-audio-run` skill). Keep such a PR a draft while its commits still
+  change; the hosted suites start when it is marked ready for review. Run audio
+  suites one at a time with no other browser tests, always ask the owner before
+  running the Firefox audio suite on Mac (it plays a tone through the Mac's
+  sound output, which the owner sets), keep and explain any failure with its
+  evidence before rerunning, and never treat them as a substitute for `listen`.
+  New audible defects get a control in `e2e/audio-capture/history.js` (or an
+  offline test like `e2e/ui/limiter.spec.js`).
 - **Dependency audit (`dependency-audit`):** never use `npm audit fix`,
   overrides or downgrades just to make it pass. Adding or renewing
   `audit-exceptions.json` is the owner's decision in a PR (see
@@ -33,6 +34,19 @@ and `docs/checks.md` for commands and test coverage.
 - **Popup layout:** in `e2e/ui/popup-layout.spec.js`, add each new
   layout-affecting popup state to `STATES` and a control for each layout defect
   fixed to `CONTROLS` (see `popup-change` skill).
+
+### Running them without waste
+
+- While you work, run the one test file you are changing
+  (`node --test tests/<name>.test.js`, or `npx playwright test
+  --config=playwright.ui.config.js <name>`). Run the whole of `npm run check`
+  once, when you are done.
+- Send a long run's output to a file and read its exit code and the file from
+  there. Don't run a suite again to see other lines of it, and don't pipe it
+  through `tail` or `grep`, which hides its exit code.
+- When you review a commit that CI has passed, don't repeat CI's suites on it.
+  Run only what tests a finding.
+- Wait for a long run in the background, not in a loop that sleeps.
 
 ## Generated files
 

@@ -12,8 +12,9 @@ Firefox somewhere else.
 `npm test` runs the real extension scripts against deterministic browser,
 DOM, and Web Audio mocks. It covers tab state and shortcuts, audio graph
 values, blocked and live-media behavior, popup controls and presets, manifest
-contracts, and the Firefox build. `npm run test:watch` reruns the tests while
-developing.
+contracts, and the Firefox build. It runs four test files at a time, so a file
+mustn't share a folder or a port with another. `npm run test:watch` reruns the
+tests while developing.
 
 ## The extension in Chromium
 

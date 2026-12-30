@@ -4,7 +4,7 @@
 // every step of each browser's job has a deadline, that the deadlines leave
 // time to upload the evidence whichever step runs out of time, judged by
 // GitHub's rules for which steps run after a failure, that each job runs
-// its browser's suite and then its trial, that the nightly runs ask for the
+// its browser's suite and then its trial, that the weekly runs ask for the
 // Firefox releases BASELINE.md needs, that the workflow runs for a change to
 // any file the audio suites load, that its paths are the ones checks.json
 // gives the hosted audio suites, and that the suites never open the popup,
@@ -169,7 +169,11 @@ function stepRuleProblems(text) {
 }
 
 // The workflow's paths.
-const FILTERS = workflowPaths(workflow, 'pull_request');
+// The kinds of pull request event that start the workflow: GitHub's usual
+// three, and a draft being marked ready, which its jobs wait for.
+const TYPES = 'types: [opened, reopened, synchronize, ready_for_review]';
+const pullRequestPaths = (text) => workflowPaths(text, 'pull_request', { also: [TYPES] });
+const FILTERS = pullRequestPaths(workflow);
 
 // Read as checks.json's patterns are, which is how GitHub reads these.
 function covered(file) {
@@ -373,7 +377,7 @@ describe('the audio workflow', () => {
     assert.ok(Number.isNaN(unbounded[0].minutes));
   });
 
-  test('runs twice each night, first on Firefox\'s current release, then on the one before', () => {
+  test('runs twice each week, first on Firefox\'s current release, then on the one before', () => {
     const crons = [...workflow.matchAll(/^ {4}- cron: '([^']+)'$/gm)].map((match) => match[1]);
     assert.equal(crons.length, 2);
     const asked = /^ {2}FIREFOX_ASKED: (.*)$/m.exec(workflow)?.[1];
@@ -383,14 +387,16 @@ describe('the audio workflow', () => {
     );
     // On the same day in Berlin, in summer time as in winter: a run's day
     // is when its Chromium suite started there (BASELINE.md).
-    for (const cron of crons) {
+    const days = crons.map((cron) => {
       const [minute, hour, ...rest] = cron.split(' ');
-      assert.deepEqual(rest, ['*', '*', '*']);
+      assert.deepEqual(rest.slice(0, 2), ['*', '*']);
       assert.ok(Number(minute) % 60 !== 0, `${cron} starts on the hour`);
       assert.ok(Number(hour) + 2 < 24, `${cron} can fall on the next day in Berlin`);
-    }
-    // A nightly run never replaces a waiting run started by hand.
-    assert.match(workflow, /group: audio-capture-trial-\$\{\{ github\.event_name == 'schedule' && 'nightly' \|\| /);
+      return rest[2];
+    });
+    assert.deepEqual(days, ['1', '4']);
+    // A weekly run never replaces a waiting run started by hand.
+    assert.match(workflow, /group: audio-capture-trial-\$\{\{ github\.event_name == 'schedule' && 'weekly' \|\| /);
     assert.match(workflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   });
 
@@ -410,6 +416,16 @@ describe('the audio workflow', () => {
     assert.deepEqual(
       commandScripts({ 'test:audio:chromium': 'npm run prepare:audio && node --test e2e/x.js', 'prepare:audio': 'node scripts/prepare.js && npm run build:chromium', 'build:chromium': 'node scripts/build-extension.js chromium' }, 'test:audio:chromium'),
       ['scripts/prepare.js', 'scripts/build-extension.js']
+    );
+  });
+
+  test('waits for a draft to be marked ready, and for nothing else', () => {
+    // Without ready_for_review among the events, a draft marked ready with
+    // no new commit would never get its runs.
+    assert.ok(workflow.includes(`  pull_request:\n    ${TYPES}\n`));
+    assert.deepEqual(
+      [...workflow.matchAll(/^ {4}if: (.*)$/gm)].map((match) => match[1]),
+      ["${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}"]
     );
   });
 
@@ -443,7 +459,7 @@ describe('the audio workflow', () => {
   test("finds paths it can't read whole, or that the workflow doesn't start by", () => {
     const list = "      - 'scripts/firefox-release.js'\n";
     assert.equal(workflow.split(list).length, 2);
-    const refused = (text, message) => assert.throws(() => workflowPaths(text, 'pull_request'), message);
+    const refused = (text, message) => assert.throws(() => pullRequestPaths(text), message);
     // Paths written in ways the reader above doesn't take in.
     refused(workflow.replace(list, `${list}      - "!extension/settings.js"\n`), /can't read "- "!extension\/settings\.js"" in pull_request's paths/);
     refused(workflow.replace(list, `${list}      - "site/demo-audio.js"\n`), /can't read/);
@@ -456,13 +472,13 @@ describe('the audio workflow', () => {
     refused(workflow.replace(/ {4}paths:\n(?: {6}.*\n)+/, '    paths:\n'), /paths: list is empty/);
     // The same list, narrowed by another filter on the event.
     refused(workflow.replace('    paths:\n', '    branches: [release]\n    paths:\n'), /pull_request has "branches: \[release\]", which can narrow/);
-    refused(workflow.replace('    paths:\n', '    types: [labeled]\n    paths:\n'), /pull_request has "types: \[labeled\]"/);
+    refused(workflow.replace(TYPES, 'types: [labeled]'), /pull_request has "types: \[labeled\]"/);
     // A single-quoted exclusion is read, and then isn't a pattern the map reads.
-    const excluded = workflowPaths(workflow.replace(list, `${list}      - '!extension/settings.js'\n`), 'pull_request');
+    const excluded = pullRequestPaths(workflow.replace(list, `${list}      - '!extension/settings.js'\n`));
     assert.equal(excluded.at(-1), '!extension/settings.js');
     assert.throws(() => workflowPathProblems(trackedFiles(), excluded, readMap(), 'audio-hosted'), /is not a pattern this map reads/);
     // And the workflow as it is reads whole.
-    assert.equal(workflowPaths(workflow, 'pull_request').length, 19);
+    assert.equal(pullRequestPaths(workflow).length, 19);
   });
 
   test('nothing but the toolbar opens the popup, and only its page loads its script and styles', () => {

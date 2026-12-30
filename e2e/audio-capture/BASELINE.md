@@ -16,14 +16,14 @@ included, with no other browser tests on the same machine meanwhile.
 - **Hosted:** one run of the "Audio suites" workflow
   (`.github/workflows/audio-capture-trial.yml`) on `main`, either started
   by hand (`workflow_dispatch`) with the Firefox release it is to run, or
-  one of its two nightly runs (see below). Its two jobs, Chromium's and
+  one of its two weekly runs (see below). Its two jobs, Chromium's and
   Firefox's, run at the same time on separate runners; together they are
   the run. Each job runs the audio capture trial after its suite; the
   trial's result is recorded but not counted. Only a run's first attempt
   counts: a rerun is recorded, not counted. Runs started by hand are
   started one at a time and each is recorded before the next starts,
   because GitHub keeps only one waiting run in the workflow's concurrency
-  group; the nightly runs have a group of their own.
+  group; the weekly runs have a group of their own.
 - **This Mac:** the two commands one after the other, from a clean checkout
   of `main`'s latest commit when the run starts, with the Mac kept awake
   (`caffeinate -i`). Chromium runs muted (`AUDIO_REGRESSION_MUTE=1`): the
@@ -63,9 +63,9 @@ result.
   `ubuntu26` 20261026.180.1). The input takes a release, or `current` or
   `previous`, which `scripts/firefox-release.js` reads from Mozilla's
   product-details when the run starts: the latest release, or the latest
-  of the major version before it. The nightly runs start at 01:17 UTC on
-  `current` and at 03:17 UTC on `previous`, so each night adds one run on
-  each. What a run asked for and got is saved with its evidence
+  of the major version before it. The weekly runs start at 01:17 UTC, on
+  Mondays on `current` and on Thursdays on `previous`; the other runs a
+  setup needs are started by hand, up to the 8 a day that count. What a run asked for and got is saved with its evidence
   (`firefox-release.json`). On this Mac, a release other than the
   installed one comes from Mozilla's archive into a folder of its own and
   runs through `FIREFOX_BIN`. The installed Firefox and its profiles aren't
@@ -97,7 +97,7 @@ request's runs) isn't counted, even if the commit is merged later.
     suites were both complete then counts among the 30, as a failure.
   - **explained:** a suite that gave no result, explained (a runner's
     fault, say). It isn't counted.
-- The nightly runs can't wait for an explanation. One that starts while
+- The weekly runs can't wait for an explanation. One that starts while
   an earlier hosted failure isn't explained yet is recorded, not counted.
 - A run that passes later doesn't cancel a failure.
 - A Firefox that doesn't start (`startupFailure` in its `environment.json`)
@@ -147,6 +147,17 @@ request's runs) isn't counted, even if the commit is merged later.
   again. The owner chose that on the same day. The change touches the
   workflow's own file, so every setup's count starts again after its
   merge.
+- **December 30, 2026:** the two nightly runs on `main` became two weekly
+  ones, on Mondays and Thursdays. Why: from November 8 to December 30 the
+  nightly runs took 31.5 hours of runner time and never finished a count.
+  A merge that changes what the workflow runs for came at least every 12
+  days, and at two runs a night the 30 need 15; the longest stretch held
+  25. The last failure in a suite itself was on November 13. Runs started
+  by hand, up to the 8 a day that count, reach 30 over 5 days, between two
+  such merges. The weekly runs still show a Firefox, Chromium or runner
+  image that breaks the suites, within a week instead of a day. The change
+  touches the workflow's own file, so every setup's count starts again
+  after its merge; on that day every count stood at 0.
 
 ## Records
 
@@ -162,8 +173,8 @@ Each run records:
 - anything else unusual, such as the Mac being in use.
 
 GitHub keeps the baseline's hosted evidence (runs started by hand or
-nightly) for 90 days, and a pull request's for 14. A run started by hand
-has its files and log downloaded when it ends; the nightly runs, when the
+weekly) for 90 days, and a pull request's for 14. A run started by hand
+has its files and log downloaded when it ends; the weekly runs, when the
 owner's tools next record runs, within those 90 days. Every run's evidence
 is kept by the owner, with the tools that record and count the runs under
 these rules. The table below is brought up to date at least for each
