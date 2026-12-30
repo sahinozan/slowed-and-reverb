@@ -1,12 +1,19 @@
 'use strict';
 
-// Decides whether a change needs the browser smoke tests, from the map of
-// which checks a change needs (checks.json). CI always runs the repository
-// checks; this only says whether the browser tests may be skipped.
+// Decides whether a change needs the browser smoke tests or the hosted audio
+// suites, from the map of which checks a change needs (checks.json). CI
+// always runs the repository checks; this only says whether one of those two
+// may be skipped.
+//
+//   node scripts/classify-ci-changes.js <browser|audio> [<before> <after>]
 //
 // Reads the changed paths, NUL-separated, on standard input (git diff
 // --no-renames --name-only -z, so a rename lists the old path as well as the
-// new one) and prints "browser=true" or "browser=false".
+// new one) and prints "browser=true" or "browser=false", or the same for
+// audio. With the two commits it also reads package.json and
+// package-lock.json in both, from the repository it is run in, and leaves a
+// change to them out when it can't reach the suite. Without them, or when it
+// can't tell, a change to either file runs the suite.
 //
 // CI runs the copies of this file and of the map from the pull request's
 // base commit, not the ones in the pull request, so a change can't choose
@@ -19,12 +26,27 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { isDeepStrictEqual } = require('node:util');
 
-const POLICY_VERSION = '3';
+const POLICY_VERSION = '4';
 const MAP_FILE = path.join(__dirname, '..', 'checks.json');
 
 // The CI job this file decides. The map names the job of each check CI runs.
 const BROWSER_JOB = 'browser-smoke';
+// The check the audio workflow runs.
+const AUDIO_CHECK = 'audio-hosted';
+
+const PACKAGE_FILES = ['package.json', 'package-lock.json'];
+const LOCKFILE_VERSION = 3;
+// The packages the two suites' own files load, and the package commands
+// their jobs run. tests/checks-map.test.js keeps both equal to what the
+// suites and the workflows really use.
+const LOADED = ['@playwright/test', 'puppeteer-core'];
+const COMMANDS = {
+  browser: ['test:e2e', 'test:firefox', 'test:ui'],
+  audio: ['test:audio:chromium', 'test:audio:firefox', 'test:audio-trial:chromium', 'test:audio-trial:firefox']
+};
 
 const WHO = ['ci', 'workflow', 'hand'];
 
@@ -137,11 +159,114 @@ function checksFor(map, file) {
   return Object.keys(map.checks).filter((name) => map.checks[name].by === 'ci');
 }
 
-// An empty list means the comparison found nothing, which shouldn't happen
-// for a real change, so it runs everything too.
-function classifyFiles(files, map = readMap()) {
-  const needsBrowser = (file) => checksFor(map, file).some((name) => map.checks[name].job === BROWSER_JOB);
-  return { browser: files.length === 0 || files.some(needsBrowser) };
+// Where Node.js finds a package from another one's folder: that one's own
+// copy before one further up. Null when it isn't installed.
+function installedAt(installed, from, name) {
+  for (let folder = from; ; folder = folder.slice(0, Math.max(0, folder.lastIndexOf('node_modules/') - 1))) {
+    const key = `${folder && `${folder}/`}node_modules/${name}`;
+    if (Object.hasOwn(installed, key)) return key;
+    if (folder === '') return null;
+  }
+}
+
+// The packages the suites load and all that those install, as the lockfile
+// has them. An optional one that isn't installed is passed over; a change
+// that installs it makes the two versions differ.
+function packagesLoaded(installed) {
+  const found = {};
+  const queue = LOADED.map((name) => ({ from: '', name, needed: true }));
+  for (const { from, name, needed } of queue) {
+    const key = installedAt(installed, from, name);
+    if (key === null && needed) throw new Error(`package-lock.json doesn't have ${name}`);
+    if (key === null || Object.hasOwn(found, key)) continue;
+    found[key] = installed[key];
+    for (const list of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+      for (const next of Object.keys(installed[key][list] ?? {})) queue.push({ from: key, name: next, needed: list === 'dependencies' });
+    }
+  }
+  return found;
+}
+
+// The commands every package puts in node_modules/.bin, which npm run looks
+// in before the system's own: one named node or playwright would replace
+// what the suites run with.
+function commandsInstalled(installed) {
+  return Object.entries(installed)
+    .filter(([key]) => key.lastIndexOf('node_modules/') === 0)
+    .flatMap(([key, { bin }]) => Object.keys(bin ?? {}).map((name) => `${name} from ${key}`));
+}
+
+// These package commands and the ones they run, with what npm runs before
+// and after each.
+function scriptsRun(scripts, names) {
+  const found = {};
+  const add = (name) => {
+    if (Object.hasOwn(found, name) || !Object.hasOwn(scripts, name)) return;
+    found[name] = scripts[name];
+    for (const [, next] of scripts[name].matchAll(/\bnpm run ([\w:-]+)/g)) addAll(next);
+  };
+  const addAll = (name) => [`pre${name}`, name, `post${name}`].forEach(add);
+  names.forEach(addAll);
+  return found;
+}
+
+// What package.json and the lockfile's copy of it say, with only the names
+// of the tools the suites don't load: their versions can change.
+function withoutToolVersions({ devDependencies, ...rest }) {
+  return { ...rest, tools: Object.entries(devDependencies).map(([name, version]) => (LOADED.includes(name) ? `${name}@${version}` : name)) };
+}
+
+// The part of package.json and package-lock.json a suite's result can depend
+// on. Only what is known to be out of its reach is left out: the packages
+// its own don't install, the tools' versions, and the commands its job
+// doesn't run. It throws on a file it can't read whole.
+function partFor(suite, { manifest, lockfile }) {
+  if (lockfile.lockfileVersion !== LOCKFILE_VERSION) {
+    throw new Error(`package-lock.json has lockfileVersion ${lockfile.lockfileVersion}, not ${LOCKFILE_VERSION}`);
+  }
+  const { scripts, ...rest } = manifest;
+  const { packages, ...about } = lockfile;
+  const { '': root, ...installed } = packages;
+  return {
+    manifest: withoutToolVersions(rest),
+    lockfile: { ...about, root: withoutToolVersions(root) },
+    scripts: scriptsRun(scripts, COMMANDS[suite]),
+    packages: packagesLoaded(installed),
+    commands: commandsInstalled(installed)
+  };
+}
+
+// Whether a change to the package files can reach a suite. `read` gives
+// both files, parsed, as they are in a commit. When it can't tell, it says
+// why and that the change can.
+function packagesReach(suite, commits, { read = packageFiles, say = (text) => process.stderr.write(text) } = {}) {
+  if (commits === null) return true;
+  try {
+    const [before, after] = commits.map((commit) => partFor(suite, read(commit)));
+    return !isDeepStrictEqual(before, after);
+  } catch (error) {
+    say(`Can't tell what the change to the packages reaches (${String(error.message).split('\n')[0]}), so the ${suite} suites run.\n`);
+    return true;
+  }
+}
+
+function packageFiles(commit) {
+  const [manifest, lockfile] = PACKAGE_FILES.map((file) =>
+    JSON.parse(execFileSync('git', ['show', `${commit}:${file}`], { encoding: 'utf8', maxBuffer: 2 ** 26, stdio: ['ignore', 'pipe', 'pipe'] }))
+  );
+  return { manifest, lockfile };
+}
+
+// Whether a change to these files needs a suite. An empty list means the
+// comparison found nothing, which shouldn't happen for a real change, so it
+// runs everything too, as a path no rule matches does.
+function classifyFiles(files, map = readMap(), { suite = 'browser', commits = null } = {}) {
+  if (suite === 'audio' && !Object.hasOwn(map.checks, AUDIO_CHECK)) fail(`has no check "${AUDIO_CHECK}"`);
+  const decides = (name) => (suite === 'audio' ? name === AUDIO_CHECK : map.checks[name].job === BROWSER_JOB);
+  const needs = (file) => ruleFor(map, file) === null || checksFor(map, file).some(decides);
+  const needing = files.filter(needs);
+  const packagesOnly = needing.length > 0 && needing.every((file) => PACKAGE_FILES.includes(file));
+  return { [suite]: files.length === 0 || (packagesOnly ? packagesReach(suite, commits) : needing.length > 0) };
 }
 
 function parsePaths(input) {
@@ -152,13 +277,27 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--policy-version') {
     process.stdout.write(`${POLICY_VERSION}\n`);
-  } else if (args.length === 0) {
-    const { browser } = classifyFiles(parsePaths(fs.readFileSync(0, 'utf8')));
-    process.stdout.write(`browser=${browser}\n`);
+  } else if (Object.hasOwn(COMMANDS, args[0] ?? '') && (args.length === 1 || args.length === 3)) {
+    const [suite, ...commits] = args;
+    const decision = classifyFiles(parsePaths(fs.readFileSync(0, 'utf8')), readMap(), { suite, commits: commits.length > 0 ? commits : null });
+    process.stdout.write(`${suite}=${decision[suite]}\n`);
   } else {
     process.stderr.write(`Unexpected arguments: ${args.join(' ')}\n`);
     process.exitCode = 2;
   }
 }
 
-module.exports = { BROWSER_JOB, POLICY_VERSION, checksFor, classifyFiles, parsePaths, patternRegExp, readMap, ruleFor };
+module.exports = {
+  BROWSER_JOB,
+  COMMANDS,
+  LOADED,
+  POLICY_VERSION,
+  checksFor,
+  classifyFiles,
+  packagesReach,
+  parsePaths,
+  patternRegExp,
+  readMap,
+  ruleFor,
+  scriptsRun
+};

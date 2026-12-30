@@ -90,28 +90,36 @@ jobs:
               mkdir -p "$(dirname "$policy_copy")"
               git show "$baseline:$classifier" > "$policy_copy"
               version=$(node "$policy_copy" --policy-version < /dev/null)
-              if [[ "$version" != 3 ]]; then
+              if [[ "$version" != 4 ]]; then
                 echo "::notice::The baseline's $classifier has another policy format, so every check runs."
               elif ! git cat-file -e "$baseline:$map" 2>/dev/null; then
                 echo "::notice::The baseline has no $map, so every check runs."
               else
                 git show "$baseline:$map" > "$policy_dir/$map"
+                # The classifier reads the package files where the change
+                # started and where it ends, as the comparison of paths does.
+                before="$baseline"
+                if [[ "$EVENT_NAME" == pull_request ]]; then before=$(git merge-base "$baseline" "$HEAD_SHA"); fi
                 # --no-renames lists a renamed file's old path too.
-                decision=$(git diff --no-renames --name-only -z "$range" | node "$policy_copy")
+                decision=$(git diff --no-renames --name-only -z "$range" | node "$policy_copy" browser "$before" "$HEAD_SHA")
                 case "$decision" in
                   browser=true | browser=false) policy=base browser="${decision#browser=}" ;;
                   *) echo "::error::The classifier printed something unexpected: $decision"; exit 1 ;;
                 esac
                 # main takes only pull requests that are up to date with it
                 # and passed this workflow (its branch protection), so a push
-                # brings files the browser tests have just run on. They run
-                # again only for a change to what the browser job's caches
-                # are made from: a pull request can read main's caches but
-                # not another pull request's, so main has to save them.
-                if [[ "$EVENT_NAME" == push && "$browser" == true ]] &&
-                  git diff --quiet "$range" -- package-lock.json .github/workflows/ci.yml; then
-                  echo "::notice::The pull request ran the browser tests on these files, so they don't run again."
-                  policy=merged browser=false
+                # brings files the browser tests have just run on, or didn't
+                # need to. They run again only, and always, for a change to
+                # what the browser job's caches are made from: a pull request
+                # can read main's caches but not another pull request's, so
+                # main has to save them.
+                if [[ "$EVENT_NAME" == push ]]; then
+                  if ! git diff --quiet "$range" -- package-lock.json .github/workflows/ci.yml; then
+                    browser=true
+                  elif [[ "$browser" == true ]]; then
+                    echo "::notice::The pull request ran the browser tests on these files, so they don't run again."
+                    policy=merged browser=false
+                  fi
                 fi
               fi
             fi
