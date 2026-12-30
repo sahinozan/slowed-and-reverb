@@ -38,10 +38,12 @@ if (omitFirefoxPlayback && process.env.TEST_WORKER_INDEX === undefined) {
 module.exports = defineConfig({
   testDir: './e2e/ui',
   testMatch: '*.spec.js',
-  fullyParallel: false,
-  // Two test files at a time, each in a browser of its own. The tests share
-  // nothing: a file's website and popup are served on a port of their own.
-  workers: 2,
+  // Any four tests at a time, each in a browser of its own. The tests share
+  // nothing, also within a file: each worker serves the website and the popup
+  // on ports of its own. GitHub's runners run two files at a time: four
+  // browsers fill their 4 cores and finish no sooner.
+  fullyParallel: !process.env.CI,
+  workers: process.env.CI ? 2 : 4,
   forbidOnly: Boolean(process.env.CI),
   // As in playwright.config.js: a test that passes only on its retry fails.
   retries: process.env.CI ? 1 : 0,
