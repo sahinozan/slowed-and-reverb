@@ -19,13 +19,14 @@ and `docs/checks.md` for commands and test coverage.
   only once both pass on the PR's final commit with the branch up to date with
   `main`: both jobs in the hosted Audio suites workflow (it isn't a required
   check, so verify by hand that neither was skipped or canceled) and the Mac
-  runs (`mac-audio-run` skill). Run audio suites one at a time with no other
-  browser tests, always ask the owner before running the Firefox audio suite on
-  Mac (it plays a tone through the Mac's sound output, which the owner sets),
-  keep and explain any failure with its evidence before rerunning, and never
-  treat them as a substitute for `listen`. New audible defects get a control in
-  `e2e/audio-capture/history.js` (or an offline test like
-  `e2e/ui/limiter.spec.js`).
+  runs (`mac-audio-run` skill). Keep such a PR a draft while its commits still
+  change; the hosted suites start when it is marked ready for review. Run audio
+  suites one at a time with no other browser tests, always ask the owner before
+  running the Firefox audio suite on Mac (it plays a tone through the Mac's
+  sound output, which the owner sets), keep and explain any failure with its
+  evidence before rerunning, and never treat them as a substitute for `listen`.
+  New audible defects get a control in `e2e/audio-capture/history.js` (or an
+  offline test like `e2e/ui/limiter.spec.js`).
 - **Dependency audit (`dependency-audit`):** never use `npm audit fix`,
   overrides or downgrades just to make it pass. Adding or renewing
   `audit-exceptions.json` is the owner's decision in a PR (see

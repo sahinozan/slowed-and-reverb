@@ -169,7 +169,11 @@ function stepRuleProblems(text) {
 }
 
 // The workflow's paths.
-const FILTERS = workflowPaths(workflow, 'pull_request');
+// The kinds of pull request event that start the workflow: GitHub's usual
+// three, and a draft being marked ready, which its jobs wait for.
+const TYPES = 'types: [opened, reopened, synchronize, ready_for_review]';
+const pullRequestPaths = (text) => workflowPaths(text, 'pull_request', { also: [TYPES] });
+const FILTERS = pullRequestPaths(workflow);
 
 // Read as checks.json's patterns are, which is how GitHub reads these.
 function covered(file) {
@@ -415,6 +419,16 @@ describe('the audio workflow', () => {
     );
   });
 
+  test('waits for a draft to be marked ready, and for nothing else', () => {
+    // Without ready_for_review among the events, a draft marked ready with
+    // no new commit would never get its runs.
+    assert.ok(workflow.includes(`  pull_request:\n    ${TYPES}\n`));
+    assert.deepEqual(
+      [...workflow.matchAll(/^ {4}if: (.*)$/gm)].map((match) => match[1]),
+      ["${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}"]
+    );
+  });
+
   test('its paths are the ones the map gives the hosted audio suites', () => {
     const map = readMap();
     assert.equal(map.checks['audio-hosted'].workflow, '.github/workflows/audio-capture-trial.yml');
@@ -445,7 +459,7 @@ describe('the audio workflow', () => {
   test("finds paths it can't read whole, or that the workflow doesn't start by", () => {
     const list = "      - 'scripts/firefox-release.js'\n";
     assert.equal(workflow.split(list).length, 2);
-    const refused = (text, message) => assert.throws(() => workflowPaths(text, 'pull_request'), message);
+    const refused = (text, message) => assert.throws(() => pullRequestPaths(text), message);
     // Paths written in ways the reader above doesn't take in.
     refused(workflow.replace(list, `${list}      - "!extension/settings.js"\n`), /can't read "- "!extension\/settings\.js"" in pull_request's paths/);
     refused(workflow.replace(list, `${list}      - "site/demo-audio.js"\n`), /can't read/);
@@ -458,13 +472,13 @@ describe('the audio workflow', () => {
     refused(workflow.replace(/ {4}paths:\n(?: {6}.*\n)+/, '    paths:\n'), /paths: list is empty/);
     // The same list, narrowed by another filter on the event.
     refused(workflow.replace('    paths:\n', '    branches: [release]\n    paths:\n'), /pull_request has "branches: \[release\]", which can narrow/);
-    refused(workflow.replace('    paths:\n', '    types: [labeled]\n    paths:\n'), /pull_request has "types: \[labeled\]"/);
+    refused(workflow.replace(TYPES, 'types: [labeled]'), /pull_request has "types: \[labeled\]"/);
     // A single-quoted exclusion is read, and then isn't a pattern the map reads.
-    const excluded = workflowPaths(workflow.replace(list, `${list}      - '!extension/settings.js'\n`), 'pull_request');
+    const excluded = pullRequestPaths(workflow.replace(list, `${list}      - '!extension/settings.js'\n`));
     assert.equal(excluded.at(-1), '!extension/settings.js');
     assert.throws(() => workflowPathProblems(trackedFiles(), excluded, readMap(), 'audio-hosted'), /is not a pattern this map reads/);
     // And the workflow as it is reads whole.
-    assert.equal(workflowPaths(workflow, 'pull_request').length, 19);
+    assert.equal(pullRequestPaths(workflow).length, 19);
   });
 
   test('nothing but the toolbar opens the popup, and only its page loads its script and styles', () => {
