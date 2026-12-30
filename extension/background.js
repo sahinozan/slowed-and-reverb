@@ -19,6 +19,8 @@ const ICONS = {
 const RESTORABLE_URL = /^https?:\/\//i;
 const TAB_STATE_PREFIX = 'tabState:';
 const tabApplyQueues = new Map();
+// The icon each tab was last given, and when that is done (setTabIcon).
+const tabIcons = new Map();
 // How many shortcuts have changed each tab since this script started. An
 // open popup shows a tab as it was after a certain one of them, and names
 // that one with each change it sends (shortcutMark); a change made on top
@@ -193,10 +195,32 @@ async function storedTabStatesForOrigins(origins) {
   return matches;
 }
 
-async function setTabIcon(tabId, enabled) {
-  try {
-    await api.action.setIcon({ tabId, path: enabled ? ICONS.on : ICONS.off });
-  } catch {}
+// Setting an icon has the browser read and decode three pictures, so one the
+// tab already has isn't set again. Every icon is set here, the popup's too
+// (SET_TAB_ICON), or what is remembered would not be what the tab shows.
+//
+// After a restart of this script nothing is remembered, and the next icon is
+// set. A tab's icons are set one after another: of two set at once, the first
+// can be the one that lands last.
+function setTabIcon(tabId, enabled) {
+  const last = tabIcons.get(tabId);
+  if (last?.enabled === enabled) return last.done;
+
+  const icon = { enabled };
+  icon.done = Promise.resolve(last?.done)
+    .then(() => api.action.setIcon({ tabId, path: enabled ? ICONS.on : ICONS.off }))
+    .catch(() => {
+      if (tabIcons.get(tabId) === icon) tabIcons.delete(tabId);
+    });
+  tabIcons.set(tabId, icon);
+  return icon.done;
+}
+
+// For a tab that loads a page: the browser has taken its icon away, and
+// shows the manifest's.
+function forgetTabIcon(tabId) {
+  const icon = tabIcons.get(tabId);
+  if (icon) icon.enabled = null;
 }
 
 async function ensureContentScript(tabId) {
@@ -209,6 +233,29 @@ async function ensureContentScript(tabId) {
   } catch {
     return false;
   }
+}
+
+// Sends a message to the content script of a YouTube tab and gives its
+// answer, or null when there is none. The scripts stay in a page until it is
+// left, so they are put in only when they are missing: nothing answers in a
+// page that has just loaded, or once the extension was updated or turned off
+// and on, and content.js answers 'unsupported' when the audio engine isn't
+// there. Putting them in twice does no harm.
+async function askYouTubeTab(tabId, url, message) {
+  const ask = () => api.tabs.sendMessage(tabId, message).catch(() => null);
+
+  // In Firefox access to YouTube can be taken away while a page is open, and
+  // the page's content script would still answer. Then the browser has to
+  // allow the scripts first. Chromium has no such permission to take away:
+  // there the access comes with the click or the shortcut.
+  const origin = getYouTubePermissionOrigin(url);
+  const optional = api.runtime.getManifest().optional_host_permissions ?? [];
+  if (!optional.includes(origin) || (await api.permissions.contains({ origins: [origin] }))) {
+    const answer = await ask();
+    if (answer && answer.blockReason !== 'unsupported') return answer;
+  }
+
+  return (await ensureContentScript(tabId)) ? ask() : null;
 }
 
 async function getTabState(tabId) {
@@ -232,14 +279,8 @@ async function getTabState(tabId) {
     return { enabled: false, blocked: true, blockReason: 'unsupportedSite' };
   }
 
-  if (!(await ensureContentScript(tabId))) {
-    return { enabled: false, blocked: true, blockReason: 'unsupported' };
-  }
-  try {
-    return await api.tabs.sendMessage(tabId, { type: 'GET_STATE' });
-  } catch {
-    return { enabled: false, blocked: true, blockReason: 'unsupported' };
-  }
+  return (await askYouTubeTab(tabId, tabUrl, { type: 'GET_STATE' }))
+    ?? { enabled: false, blocked: true, blockReason: 'unsupported' };
 }
 
 async function applyToTab(tabId, url, settings, enabled) {
@@ -256,18 +297,10 @@ async function applyToTab(tabId, url, settings, enabled) {
     return { success: false, blocked: true, blockReason: 'unsupportedSite' };
   }
 
-  if (!spotify && !(await ensureContentScript(tabId))) {
-    await forgetTabState(tabId);
-    await setTabIcon(tabId, false);
-    return { success: false, blocked: true, blockReason: 'unsupported' };
-  }
-
-  let response;
-  try {
-    response = await api.tabs.sendMessage(tabId, { type: 'UPDATE_AUDIO', settings, enabled });
-  } catch {
-    response = null;
-  }
+  const change = { type: 'UPDATE_AUDIO', settings, enabled };
+  const response = spotify
+    ? await api.tabs.sendMessage(tabId, change).catch(() => null)
+    : await askYouTubeTab(tabId, url, change);
 
   if (!response?.success) {
     await forgetTabState(tabId);
@@ -427,6 +460,12 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'SET_TAB_ICON') {
+    if (!extensionPageSender || message.tabId === undefined) return;
+    setTabIcon(message.tabId, Boolean(message.enabled));
+    return;
+  }
+
   if (message.type === 'WAIT_FOR_TAB') {
     if (!extensionPageSender || message.tabId === undefined) return;
     // Answers once everything asked of the tab so far has been done, with
@@ -530,6 +569,7 @@ api.runtime.onStartup.addListener(() => {
 api.tabs.onRemoved.addListener((tabId) => {
   shortcutCounts.delete(tabId);
   spotifyBridgeTabs.delete(tabId);
+  tabIcons.delete(tabId);
   youtubeTabs.delete(tabId);
   forgetTabState(tabId).catch(() => {});
 });
@@ -550,6 +590,7 @@ api.tabs.onActivated.addListener(async ({ tabId }) => {
 
 api.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading') {
+    forgetTabIcon(tabId);
     const trackedOrigin = youtubeTabs.get(tabId);
     if (trackedOrigin && trackedOrigin !== getYouTubePermissionOrigin(tab.url)) {
       youtubeTabs.delete(tabId);

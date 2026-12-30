@@ -34,6 +34,11 @@ no reload offered, and shows the tab once the page has loaded. The popup there i
 tab, not the browser's popup window, so closing the real one is still checked
 by hand.
 
+It also checks that a change of a setting puts the scripts into a page and
+sets the toolbar icon only when that is needed, also after the page has loaded
+again and after the extension was turned off and on. The browser doesn't tell
+which icon a tab has, so a badge set with each icon stands in for it.
+
 ## The extension in Firefox
 
 `npm run test:firefox` runs the Firefox build in the installed Firefox through

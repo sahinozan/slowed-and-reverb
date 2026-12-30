@@ -27,8 +27,10 @@ async function createPopupHarness(options = {}) {
     permissionRequestResult: options.permissionRequestResult,
     executeScriptError: options.executeScriptError,
     runtimeResponseTimeoutMs: options.runtimeResponseTimeoutMs,
+    page: options.page,
     onTabMessage(tabId, message) {
       if (options.onTabMessage) return options.onTabMessage(tabId, message);
+      if (options.page) return options.page.answer(message);
       if (message.type === 'GET_STATE') return options.contentState ?? null;
       return options.applyResult ?? { success: true };
     }

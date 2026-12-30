@@ -29,11 +29,6 @@ const PRESETS = Object.freeze(Object.fromEntries(
   ])
 ));
 
-const ICONS = {
-  on: { 16: 'assets/icon16.png', 48: 'assets/icon48.png', 128: 'assets/icon128.png' },
-  off: { 16: 'assets/icon16-off.png', 48: 'assets/icon48-off.png', 128: 'assets/icon128-off.png' }
-};
-
 const BLOCKED_TEXT = {
   drm: "This site protects its audio, so the effects can't change it.",
   unsupportedSite:
@@ -149,8 +144,10 @@ async function ensureContentScript(tabId) {
   }
 }
 
+// The background script sets the icon, since it remembers which one the tab
+// has (setTabIcon in background.js).
 function setTabIcon(tabId, enabled) {
-  api.action.setIcon({ tabId, path: enabled ? ICONS.on : ICONS.off }).catch(() => {});
+  api.runtime.sendMessage({ type: 'SET_TAB_ICON', tabId, enabled }).catch(() => {});
 }
 
 const themeGrid = el('theme-grid');
@@ -927,7 +924,12 @@ function eqClientYToDb(clientY) {
 }
 
 function setEqBand(band, db) {
-  eqState[band] = Math.max(-EQ_DB_MAX, Math.min(EQ_DB_MAX, db));
+  const next = Math.max(-EQ_DB_MAX, Math.min(EQ_DB_MAX, db));
+  // A handle moves in whole dB, so most moves of the pointer change nothing.
+  // One that ends where it was still turns the effect on, as moving any
+  // slider does.
+  if (next === eqState[band] && els.power.checked) return;
+  eqState[band] = next;
   renderEq();
   saveAndApplySettings(true);
 }
@@ -1710,39 +1712,38 @@ async function showActiveTab(current) {
         return;
       }
     }
+  }
 
+  let shortcut;
+  let reportsBefore;
+  // The tab's answer, or undefined when there is none.
+  const ask = async () => {
+    // It must not be from before a shortcut whose change is still being made.
+    shortcut = await waitForTab(tab.id);
+    if (!current()) return undefined;
+    reportsBefore = tabReports;
+    return api.tabs.sendMessage(tab.id, { type: 'GET_STATE' }).catch(() => undefined);
+  };
+
+  // The scripts are put into a YouTube page only when they are missing there,
+  // as in background.js (askYouTubeTab).
+  let state = await ask();
+  if (!current()) return;
+  if (!spotify && (state === undefined || state?.blockReason === 'unsupported')) {
     const injected = await ensureContentScript(tab.id);
     if (!current()) return;
-    if (!injected) {
-      hideSpotifyPermissionPanel();
-      hideYouTubePermissionPanel();
-      setBlocked(true, 'unsupported');
-      setPowerUI(false);
-      setTabIcon(tab.id, false);
-      return;
-    }
+    if (injected) state = await ask();
+    if (!current()) return;
   }
 
-  // The tab's answer must not be from before a shortcut whose change is
-  // still being made.
-  const shortcut = await waitForTab(tab.id);
-  if (!current()) return;
-
-  let state;
-  let answered = true;
-  const reportsBefore = tabReports;
-  try {
-    state = await api.tabs.sendMessage(tab.id, { type: 'GET_STATE' });
-  } catch {
-    answered = false;
-  }
-  if (!current()) return;
-
-  if (!answered) {
+  if (state === undefined) {
     setBlocked(true, spotify ? 'drm' : 'unsupported');
     if (spotify) {
       els.blockedBanner.hidden = true;
       showSpotifyPermissionPanel('reload');
+    } else {
+      hideSpotifyPermissionPanel();
+      hideYouTubePermissionPanel();
     }
     setPowerUI(false);
     setTabIcon(tab.id, false);

@@ -37,7 +37,6 @@
   }
 
   window.chrome = {
-    action: { setIcon: async () => {} },
     permissions: { contains: async () => true, request: async () => true },
     runtime: {
       id: 'site-demo',

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
-const { dispatchRuntimeMessage, flushPromises } = require('./helpers/browser-api');
+const { createYouTubePage, dispatchRuntimeMessage, flushPromises } = require('./helpers/browser-api');
 const { createPopupHarness } = require('./helpers/popup-harness');
 
 const DEFAULT_SETTINGS = {
@@ -419,7 +419,7 @@ describe('popup behavior', () => {
       const harness = await createPopupHarness({
         activeTab: { id: 9, url: site.url },
         manifest: firefoxManifest,
-        contentState: { enabled: false, settings: DEFAULT_SETTINGS, blocked: false, live: false }
+        page: createYouTubePage()
       });
       t.after(() => close(harness));
       const document = harness.window.document;
@@ -448,9 +448,7 @@ describe('popup behavior', () => {
   });
 
   test('keeps optional YouTube access out of the Chromium popup flow', async (t) => {
-    const harness = await createPopupHarness({
-      contentState: { enabled: false, settings: DEFAULT_SETTINGS, blocked: false, live: false }
-    });
+    const harness = await createPopupHarness({ page: createYouTubePage() });
     t.after(() => close(harness));
 
     assert.equal(harness.window.document.getElementById('youtube-permission-panel').hidden, true);
@@ -687,7 +685,7 @@ describe('popup behavior', () => {
   });
 
   test('shows an unsupported-page state when injection is rejected', async (t) => {
-    const harness = await createPopupHarness({ executeScriptError: new Error('restricted page') });
+    const harness = await createPopupHarness({ page: createYouTubePage({ accessible: false }) });
     t.after(() => close(harness));
     const document = harness.window.document;
 
@@ -697,6 +695,93 @@ describe('popup behavior', () => {
     assert.equal(document.getElementById('power-toggle').checked, false);
     assert.equal(document.getElementById('power-toggle').disabled, true);
     assert.equal(audioUpdates(harness).length, 0);
+  });
+
+  test('puts the scripts into a page only when they are missing there', async (t) => {
+    const playing = { enabled: true, settings: { ...DEFAULT_SETTINGS, speed: 0.9 } };
+    const cases = [
+      { name: 'both there', page: { engine: true, bridge: true, ...playing }, puts: 0, speed: '0.9' },
+      { name: 'a page that has just loaded', page: {}, puts: 2, speed: '0.8' },
+      { name: 'the engine without content.js', page: { engine: true }, puts: 2, speed: '0.8' },
+      { name: 'content.js without the engine', page: { bridge: true }, puts: 2, speed: '0.8' }
+    ];
+
+    for (const { name, page: start, puts, speed } of cases) {
+      const page = createYouTubePage(start);
+      const harness = await createPopupHarness({ page });
+      t.after(() => close(harness));
+      const document = harness.window.document;
+
+      assert.equal(harness.calls.executeScript.length, puts, name);
+      assert.equal(document.getElementById('reload-panel').hidden, true, name);
+      assert.equal(document.getElementById('power-toggle').checked, true, name);
+      assert.equal(document.getElementById('speed-slider').value, speed, name);
+      assert.equal(page.enabled, true, name);
+    }
+  });
+
+  test('has the background script set the icon, so that a later change sets it right', async (t) => {
+    const page = createYouTubePage({ engine: true, bridge: true, enabled: true, settings: SLOWED });
+    const harness = await createPopupHarness({ page });
+    t.after(() => close(harness));
+    const document = harness.window.document;
+    const asked = () => harness.calls.runtimeMessages.filter(({ type }) => type === 'SET_TAB_ICON');
+    assert.deepEqual(asked(), [{ type: 'SET_TAB_ICON', tabId: 9, enabled: true }]);
+    assert.equal(page.icon, 'on');
+
+    // The page can't be reached for a moment, so the popup turns the icon off.
+    Object.assign(page, { bridge: false, accessible: false });
+    const shortcut = () => dispatchRuntimeMessage(
+      harness.events.runtimeMessage, { type: 'SHORTCUT_APPLIED', tabId: 9 }, { id: 'example' }
+    );
+    await shortcut();
+    for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    assert.equal(document.getElementById('power-toggle').disabled, true);
+    assert.equal(page.icon, 'off');
+
+    Object.assign(page, { bridge: true, accessible: true });
+    await shortcut();
+    for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    document.querySelector('[data-preset="nightcore"]').click();
+    for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    assert.equal(page.enabled, true);
+    assert.equal(page.icon, 'on');
+  });
+
+  test('sends an equalizer handle only when its value changes', async (t) => {
+    const page = createYouTubePage({ engine: true, bridge: true, enabled: true, settings: DEFAULT_SETTINGS });
+    const harness = await createPopupHarness({ page });
+    t.after(() => close(harness));
+    const { document, MouseEvent } = harness.window;
+    const handle = document.getElementById('eq-handle-low');
+    // jsdom has no layout: a point of the screen is the same point of the curve.
+    Object.assign(document.getElementById('eq-curve'), {
+      createSVGPoint: () => ({ matrixTransform() { return this; } }),
+      getScreenCTM: () => ({ inverse() {} })
+    });
+    handle.setPointerCapture = () => {};
+    const pointer = async (type, clientY) => {
+      handle.dispatchEvent(new MouseEvent(type, { clientY, bubbles: true }));
+      await flushPromises();
+      await flushPromises();
+    };
+
+    // 0 dB is at 42 and a dB is 2.8 high. 28 moves go up from 0 to +3.
+    await pointer('pointerdown', 42);
+    for (let step = 1; step <= 28; step++) await pointer('pointermove', 42 - step * 0.3);
+    await pointer('pointerup', 33.6);
+    assert.deepEqual(page.changes.map(({ settings }) => settings.eqLow), [1, 2, 3]);
+
+    // With the effect off, a handle turns it on also where it already is.
+    document.getElementById('power-toggle').click();
+    await flushPromises();
+    await flushPromises();
+    assert.equal(page.enabled, false);
+    await pointer('pointerdown', 33.6);
+    await pointer('pointerup', 33.6);
+    assert.equal(page.enabled, true);
+    assert.equal(page.changes.length, 5);
+    assert.equal(page.changes.at(-1).settings.eqLow, 3);
   });
 
   test('opens with the last preset label before the tab answers', async (t) => {

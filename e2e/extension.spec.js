@@ -322,6 +322,77 @@ test('says that a page is still loading, and shows the tab once it has loaded', 
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
 });
 
+// What background.js counts on: a page keeps its scripts, and a tab its icon,
+// until the page is loaded again. The browser doesn't tell which icon a tab
+// has, but it keeps and drops a tab's badge text together with the icon, so
+// here each icon that is set leaves its name as the badge.
+test('puts the scripts into a page and sets the icon only when that is needed', async ({ extension }) => {
+  const { serviceWorker } = extension;
+  const url = `${extension.fixtureUrl}?changes`;
+  const page = await extension.context.newPage();
+  await page.goto(url);
+  const player = page.locator('#player');
+  await expect(player).toHaveJSProperty('readyState', 4);
+  const { id } = await fixtureTab(serviceWorker, url);
+
+  await serviceWorker.evaluate(() => {
+    const { scripting, action } = chrome;
+    const [executeScript, setIcon] = [scripting.executeScript, action.setIcon];
+    globalThis.asked = { scripts: 0, icons: 0 };
+    scripting.executeScript = (details) => {
+      asked.scripts++;
+      return executeScript(details);
+    };
+    action.setIcon = async (details) => {
+      asked.icons++;
+      await setIcon(details);
+      const text = details.path[16].includes('-off') ? 'off' : 'on';
+      await action.setBadgeText({ tabId: details.tabId, text });
+    };
+    globalThis.stopCounting = () => Object.assign(scripting, { executeScript }) && Object.assign(action, { setIcon });
+  });
+  const change = async (speed, enabled = true) => {
+    const result = await serviceWorker.evaluate(
+      ({ id, url, speed, enabled }) => queueTabApply(id, url, { speed }, enabled),
+      { id, url: page.url(), speed, enabled }
+    );
+    expect(result.success).toBe(true);
+    await expect(player).toHaveJSProperty('playbackRate', enabled ? speed : 1);
+  };
+  const asked = () => serviceWorker.evaluate(() => ({ ...asked }));
+  const icon = () => serviceWorker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), id);
+
+  try {
+    await change(0.8);
+    expect(await icon()).toBe('on');
+    const first = await asked();
+    expect(first.scripts).toBe(2);
+    for (const speed of [0.85, 0.9, 0.95]) await change(speed);
+    expect(await asked()).toEqual(first);
+
+    // Loaded again, the page has the settings back, and so has the tab its icon.
+    await page.reload();
+    await expect(player).toHaveJSProperty('playbackRate', 0.95);
+    await expect.poll(icon).toBe('on');
+    await change(0.9);
+    expect(await icon()).toBe('on');
+
+    // To another page and back, with a change on each as soon as it is there.
+    await page.goto(`${url}-elsewhere`);
+    await change(0.85);
+    await expect.poll(icon).toBe('on');
+    await page.goBack();
+    await change(0.8);
+    await expect.poll(icon).toBe('on');
+
+    await change(0.8, false);
+    expect(await icon()).toBe('off');
+  } finally {
+    await serviceWorker.evaluate(() => stopCounting());
+    await page.close();
+  }
+});
+
 test("answers Spotify's turn-on with the effect running on a playing song", async ({
   extension
 }) => {
@@ -530,4 +601,13 @@ test('puts the audio back when the extension is turned off in the browser', asyn
   } finally {
     await setEnabled(true);
   }
+
+  // Back on, the extension can't reach the content.js it had in the page, so
+  // the next change puts the scripts in again, next to the engine still there.
+  const change = ({ tabId, url, settings }) => queueTabApply(tabId, url, settings, true);
+  await expect.poll(() => extension.context.serviceWorkers().length).toBe(1);
+  const [serviceWorker] = extension.context.serviceWorkers();
+  const result = await serviceWorker.evaluate(change, { tabId: youtubeTab.id, url: youtubeUrl, settings });
+  expect(result.success).toBe(true);
+  await expect(youtube.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
 });
