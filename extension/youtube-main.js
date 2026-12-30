@@ -119,6 +119,8 @@
   // silence Chromium closes the sound device by itself. So by a minute
   // nothing is cut off, and waking opens the device no more often than before.
   const IDLE_MS = 60000;
+  // How long the engine rests before it tries a sound output that failed again.
+  const RETRY_MS = 1000;
 
   let audioContext = null;
   let impulseResponse = null;
@@ -130,6 +132,7 @@
   // Whether this engine, and not the browser, has suspended the context.
   let asleep = false;
   let sleepTimer = null;
+  let retryAt = 0;
 
   let currentSettings = { ...NEUTRAL_SETTINGS };
   let effectEnabled = false;
@@ -371,10 +374,22 @@
     if (FIREFOX) return;
     window.clearTimeout(sleepTimer);
     sleepTimer = window.setTimeout(() => {
-      if (somethingPlays() || audioContext.state !== 'running') return;
-      asleep = true;
-      audioContext.suspend().catch(() => {});
+      if (!somethingPlays() && audioContext.state === 'running') sleep();
     }, IDLE_MS);
+  }
+
+  function sleep() {
+    asleep = true;
+    audioContext.suspend().catch(() => {});
+  }
+
+  // When the sound output fails just as the context starts, Chromium doesn't
+  // try it again, whatever resume() asks, until the context is suspended. So
+  // the context goes back to sleep, and the check on the bridge wakes it if a
+  // song plays: after a rest, because the output may stay broken.
+  function handleOutputError() {
+    retryAt = window.performance.now() + RETRY_MS;
+    sleep();
   }
 
   // The path each setting is scheduled to take, as the points it reaches:
@@ -399,6 +414,16 @@
   // Replaces a setting's path from `start` on with `points`, keeping the old
   // path up to `start`, so a change that overlaps an earlier one never jumps.
   function schedulePath(context, param, start, points) {
+    // A sleeping context's clock stands still: a fade or a silent gap would
+    // wait there and be heard in the next song. Nothing can be heard now, so
+    // the setting goes straight to where it would end.
+    if (asleep) {
+      const { value } = points.at(-1);
+      param.cancelScheduledValues(0);
+      param.value = value;
+      paths.set(param, [{ time: 0, value, ramp: false }]);
+      return;
+    }
     const path = paths.get(param) ?? [{ time: 0, value: param.value, ramp: false }];
     const value = pathValue(path, start);
     param.cancelScheduledValues(start);
@@ -411,12 +436,8 @@
     const kept = path.filter((point) => point.time < start);
     const played = kept.findLastIndex((point) => point.time <= context.currentTime);
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
-    // A sleeping context's clock stands still: a fade or a silent gap would
-    // wait there and be heard in the next song. So a value that moves wakes
-    // the context, and one that is awake stays so until long after.
-    if (points.every((point) => point.value === value)) return;
-    if (asleep) wake();
-    else sleepWhenIdle();
+    // Nor may it go to sleep partway through.
+    if (points.some((point) => point.value !== value)) sleepWhenIdle();
   }
 
   function smoothTo(param, value) {
@@ -544,11 +565,12 @@
   }
 
   // Sets the crossfade and the player's speed and pitch mode. A change that
-  // makes the player click waits until the output has faded out.
+  // makes the player click waits until the output has faded out. While the
+  // context sleeps there is nothing to fade out.
   function changePlayback(media, pipeline, enabled, speed, keepPitch) {
     cancelPendingPlayback(pipeline);
 
-    if (!playbackClicks(media, speed, keepPitch)) {
+    if (asleep || !playbackClicks(media, speed, keepPitch)) {
       setPipelineEnabled(pipeline, enabled);
       setPlayback(media, speed, keepPitch);
       return;
@@ -634,6 +656,7 @@
 
     if (!audioContext) {
       audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      if (!FIREFOX) audioContext.addEventListener('error', handleOutputError);
     }
     resumeAudioContext();
 
@@ -722,6 +745,8 @@
       };
       pipelines.set(media, pipeline);
       activePipelines.set(media, pipeline);
+      // This one may be playing already.
+      if (asleep) resumeAudioContext();
 
       // Reused media elements often reset playbackRate when a new track starts.
       media.addEventListener('play', pipeline.playListener);
@@ -918,7 +943,7 @@
     bridgeCheckTimer = window.setInterval(() => {
       // Something else in the page can keep a player's events from this
       // engine, and a song must not stay silent for it.
-      if (asleep) resumeAudioContext();
+      if (asleep && window.performance.now() >= retryAt) resumeAudioContext();
       if (bridgeAnswers()) return;
 
       window.clearInterval(bridgeCheckTimer);

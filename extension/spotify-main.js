@@ -117,6 +117,8 @@
   // silence Chromium closes the sound device by itself. So by a minute
   // nothing is cut off, and waking opens the device no more often than before.
   const IDLE_MS = 60000;
+  // How long the engine rests before it tries a sound output that failed again.
+  const RETRY_MS = 1000;
 
   // The path each setting is scheduled to take, as the points it reaches:
   // in a straight line from the point before (ramp), or by jumping. Firefox
@@ -140,6 +142,17 @@
   // Replaces a setting's path from `start` on with `points`, keeping the old
   // path up to `start`, so a change that overlaps an earlier one never jumps.
   function schedulePath(context, param, start, points) {
+    const pipeline = contextPipelines.get(context);
+    // A sleeping context's clock stands still: a fade or a silent gap would
+    // wait there and be heard in the next song. Nothing can be heard now, so
+    // the setting goes straight to where it would end.
+    if (pipeline.asleep) {
+      const { value } = points.at(-1);
+      param.cancelScheduledValues(0);
+      param.value = value;
+      paths.set(param, [{ time: 0, value, ramp: false }]);
+      return;
+    }
     const path = paths.get(param) ?? [{ time: 0, value: param.value, ramp: false }];
     const value = pathValue(path, start);
     param.cancelScheduledValues(start);
@@ -152,13 +165,8 @@
     const kept = path.filter((point) => point.time < start);
     const played = kept.findLastIndex((point) => point.time <= context.currentTime);
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
-    // A sleeping context's clock stands still: a fade or a silent gap would
-    // wait there and be heard in the next song. So a value that moves wakes
-    // the context, and one that is awake stays so until long after.
-    if (points.every((point) => point.value === value)) return;
-    const pipeline = contextPipelines.get(context);
-    if (pipeline.asleep) wake(pipeline);
-    else sleepWhenIdle(pipeline);
+    // Nor may it go to sleep partway through.
+    if (points.some((point) => point.value !== value)) sleepWhenIdle(pipeline);
   }
 
   function smoothTo(context, param, value) {
@@ -514,11 +522,12 @@
   }
 
   // Sets the crossfade and the player's speed and pitch mode. A change that
-  // makes the player click waits until the output has faded out.
+  // makes the player click waits until the output has faded out. While the
+  // context sleeps there is nothing to fade out.
   function changePlayback(media, pipeline, active, speed, keepPitch) {
     cancelPendingPlayback(pipeline);
 
-    if (!playbackClicks(media, speed, keepPitch)) {
+    if (pipeline.asleep || !playbackClicks(media, speed, keepPitch)) {
       setPipelineEnabled(pipeline, active);
       setPlayback(media, speed, keepPitch);
       return;
@@ -615,10 +624,12 @@
         pendingPlayback: null,
         // Whether this engine, and not the browser, has suspended the context.
         asleep: false,
-        sleepTimer: null
+        sleepTimer: null,
+        retryAt: 0
       };
       pipelines.set(media, pipeline);
       contextPipelines.set(context, pipeline);
+      if (!FIREFOX) context.addEventListener('error', () => handleOutputError(pipeline));
       for (const type of ['pause', 'ended', 'emptied']) {
         media.addEventListener(type, () => sleepWhenIdle(pipeline));
       }
@@ -658,10 +669,22 @@
     if (FIREFOX) return;
     window.clearTimeout(pipeline.sleepTimer);
     pipeline.sleepTimer = window.setTimeout(() => {
-      if (plays(pipeline) || pipeline.context.state !== 'running') return;
-      pipeline.asleep = true;
-      pipeline.context.suspend().catch(() => {});
+      if (!plays(pipeline) && pipeline.context.state === 'running') sleep(pipeline);
     }, IDLE_MS);
+  }
+
+  function sleep(pipeline) {
+    pipeline.asleep = true;
+    pipeline.context.suspend().catch(() => {});
+  }
+
+  // When the sound output fails just as the context starts, Chromium doesn't
+  // try it again, whatever resume() asks, until the context is suspended. So
+  // the context goes back to sleep, and the check on the bridge wakes it if a
+  // song plays: after a rest, because the output may stay broken.
+  function handleOutputError(pipeline) {
+    pipeline.retryAt = window.performance.now() + RETRY_MS;
+    sleep(pipeline);
   }
 
   function applySettings(media) {
@@ -806,7 +829,7 @@
       // engine, and a song must not stay silent for it.
       for (const media of mediaElements) {
         const pipeline = pipelines.get(media);
-        if (pipeline?.asleep) resumePipeline(pipeline);
+        if (pipeline?.asleep && window.performance.now() >= pipeline.retryAt) resumePipeline(pipeline);
       }
       if (bridgeAnswers()) return;
 

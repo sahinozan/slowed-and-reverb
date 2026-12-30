@@ -422,15 +422,13 @@ for (const [site, main, isolated] of [
     await playLooped(page);
     await playsOn();
 
-    // Turned off asleep: the context wakes for the change, then sleeps again.
+    // Turned off asleep, which waits for the next song.
     await pause();
     await page.clock.fastForward('01:00');
     await expect.poll(states).toEqual(['suspended']);
     await update(false);
     await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 1);
-    await expect.poll(states).toEqual(['running']);
-    await page.clock.fastForward('01:00');
-    await expect.poll(states).toEqual(['suspended']);
+    expect(await states()).toEqual(['suspended']);
     await playLooped(page);
     await playsOn();
   });

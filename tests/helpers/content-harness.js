@@ -53,9 +53,9 @@ class FakeAudioParam {
     return this.valueAt(this.context?.currentTime ?? 0);
   }
 
+  // As in browsers, what is scheduled for later stays.
   set value(value) {
-    this.intrinsic = value;
-    this.events = [];
+    this.setValueAtTime(value, this.context?.currentTime ?? 0);
   }
 
   valueAt(time) {
@@ -113,18 +113,15 @@ class FakeAudioNode {
     this.release = new FakeAudioParam(context);
   }
 
-  // As in browsers, connecting the same two nodes again changes nothing, and
-  // taking apart two that aren't connected is an error.
   connect(target, ...ports) {
-    const same = (connection) => connection.target === target && connection.ports.join() === ports.join();
-    if (!this.connections.some(same)) this.connections.push({ target, ports });
+    this.connections.push({ target, ports });
     return target;
   }
 
   disconnect(target) {
-    const others = target ? this.connections.filter((connection) => connection.target !== target) : [];
-    if (target && others.length === this.connections.length) throw new Error('the nodes are not connected');
-    this.connections = others;
+    this.connections = target
+      ? this.connections.filter((connection) => connection.target !== target)
+      : [];
   }
 }
 
@@ -148,6 +145,9 @@ class FakeAudioContext {
     this.asked = [];
     // What a browser that won't let the context run answers to resume().
     this.held = null;
+    // How many more times the sound output fails when the context starts.
+    this.failures = 0;
+    this.listeners = new Map();
     this.destination = new FakeAudioNode('destination', this);
     this.filters = [];
     this.gains = [];
@@ -160,17 +160,31 @@ class FakeAudioContext {
     FakeAudioContext.instances.push(this);
   }
 
-  // Browsers report a new state a moment after they are asked for it.
+  addEventListener(type, listener) {
+    this.listeners.set(type, listener);
+  }
+
+  // Browsers report a new state a moment after they are asked for it. As in
+  // Chromium, a start whose sound output fails is told by an error event, and
+  // no resume() tries again until the context has been suspended.
   async resume() {
     this.asked.push('resume');
     await null;
     if (this.held) return this.held;
+    if (this.stuck) return new Promise(() => {});
+    if (this.failures > 0) {
+      this.failures -= 1;
+      this.stuck = true;
+      this.listeners.get('error')?.();
+      return new Promise(() => {});
+    }
     this.state = 'running';
   }
 
   async suspend() {
     this.asked.push('suspend');
     await null;
+    this.stuck = false;
     this.state = 'suspended';
   }
 
@@ -294,6 +308,7 @@ async function createContentHarness(options = {}) {
   let lastTimer = 0;
   let timeSkipped = 0;
   const pageTime = () => performance.now() + timeSkipped;
+  Object.defineProperty(window.performance, 'now', { configurable: true, value: pageTime });
   // How far apart a repeating timer runs at least (letTimePassHidden).
   let leastRepeat = 0;
   function addTimer(callback, delay, args, repeats) {

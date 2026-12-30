@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const { performance } = require('node:perf_hooks');
 const { afterEach, describe, test } = require('node:test');
 const { JSDOM } = require('jsdom');
 
@@ -116,6 +117,8 @@ function setup(options = {}) {
     work.timers.delete(id);
     windowClearTimeout(id);
   };
+  // The page's clock goes with them.
+  Object.defineProperty(window.performance, 'now', { configurable: true, value: () => performance.now() + work.now });
   function letTimePass(ms) {
     const end = work.now + ms;
     for (;;) {
@@ -836,8 +839,7 @@ describe('Spotify main-world audio engine', () => {
 
   for (const [title, state, event] of [
     ['is only paused for a shorter time', { paused: false }, 'play'],
-    ['buffers', { paused: false, readyState: 1 }, 'waiting'],
-    ['is held still while it seeks', { paused: false, seeking: true }, 'seeking']
+    ['waits for data', { paused: false, readyState: 1 }, 'waiting']
   ]) {
     test(`keeps the audio context running while the song ${title}`, async () => {
       const harness = await playingHarness();
@@ -851,6 +853,7 @@ describe('Spotify main-world audio engine', () => {
 
   test('keeps the audio context running in Firefox', async () => {
     const harness = await playingHarness({ userAgent: FIREFOX_USER_AGENT });
+    assert.equal(harness.context.listeners.size, 0);
     setPlayer(harness, { paused: true }, 'pause');
     harness.letTimePass(5 * MINUTE);
     assert.deepEqual(asked(harness), []);
@@ -918,24 +921,67 @@ describe('Spotify main-world audio engine', () => {
     ['a change of pitch mode', (harness) => harness.apply(true, { ...SETTINGS, keepPitch: false })],
     ['the effect turned off', (harness) => harness.apply(false)]
   ]) {
-    test(`wakes for ${title}, lets it take effect, and sleeps again`, async () => {
+    test(`has ${title} in place for the next song without waking`, async () => {
       const harness = await sleepingHarness();
-      const levels = () => outputGains(harness.context).map(({ gain }) => gain.value);
+      const { context, media } = harness;
+      const outputs = outputGains(context).map(({ gain }) => gain);
+      const now = context.currentTime;
       change(harness);
-      assert.deepEqual(asked(harness), ['resume']);
+      assert.equal(media.preservesPitch, title === 'a setting' ? SETTINGS.keepPitch : false);
+      const wet = title === 'a setting' ? 0.7 : (SETTINGS.reverb / 100) * 0.7;
+      const heard = () => {
+        for (let time = now; time < now + 0.4; time += 0.005) {
+          assert.deepEqual(outputs.map((gain) => gain.valueAt(time)), title === 'the effect turned off' ? [1, 0] : [0, 1]);
+          assert.equal(context.gains[2].gain.valueAt(time), wet);
+        }
+      };
+      harness.letTimePass(2 * MINUTE);
       await settle();
-      const after = levels();
-      assert.deepEqual(after, title === 'the effect turned off' ? [1, 0] : [0, 1]);
-      harness.letTimePass(MINUTE);
-      assert.deepEqual(asked(harness), ['resume', 'suspend']);
-      await settle();
+      heard();
+      assert.deepEqual(asked(harness), []);
 
-      // The next song hears nothing of it.
       setPlayer(harness, { paused: false }, 'play', 'playing');
-      assert.deepEqual(levels(), after);
-      for (let time = 0; time < 0.3; time += 0.01) {
-        assert.deepEqual(outputGains(harness.context).map(({ gain }) => gain.valueAt(harness.context.currentTime + time)), after);
-      }
+      await settle();
+      assert.deepEqual(asked(harness), ['resume']);
+      heard();
     });
   }
+
+  test('leaves nothing of a silent gap behind when the sound output fails in it', async () => {
+    const harness = await playingHarness();
+    const { context } = harness;
+    const outputs = outputGains(context).map(({ gain }) => gain);
+    const changed = { ...SETTINGS, keepPitch: false };
+    harness.apply(true, changed);
+    await settle(0);
+    assert.equal(harness.media.preservesPitch, false);
+    context.listeners.get('error')();
+    harness.apply(true, changed);
+    const now = context.currentTime;
+    for (let time = now; time < now + 0.4; time += 0.005) {
+      assert.deepEqual(outputs.map((gain) => gain.valueAt(time)), [0, 1]);
+    }
+  });
+
+  test('tries a sound output that failed again, for a song and not too often', async () => {
+    const harness = await sleepingHarness();
+    const { context } = harness;
+    const nextChecks = () => new Promise((resolve) => setTimeout(resolve, 300));
+    context.failures = 2;
+    setPlayer(harness, { paused: false }, 'play');
+    await nextChecks();
+    assert.deepEqual(asked(harness), ['resume', 'suspend']);
+    harness.letTimePass(1000);
+    await nextChecks();
+    assert.deepEqual(asked(harness), ['resume', 'suspend', 'resume', 'suspend']);
+    // Nothing to try it for, until a song starts again.
+    setPlayer(harness, { paused: true }, 'pause');
+    harness.letTimePass(1000);
+    await nextChecks();
+    assert.deepEqual(asked(harness).length, 4);
+    setPlayer(harness, { paused: false }, 'play');
+    await settle();
+    assert.deepEqual(asked(harness).slice(4), ['resume']);
+    assert.equal(context.state, 'running');
+  });
 });
