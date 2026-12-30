@@ -114,13 +114,20 @@
   const MAX_ACTIVE_PIPELINES = 32;
 
   // How long nothing may have played before the engine lets the context sleep
-  // (sleepWhenIdle). A paused song costs as much as one that plays. The
+  // (tendAudioContext). A paused song costs as much as one that plays. The
   // longest echo takes about 30 seconds to die away, and after 30 seconds of
   // silence Chromium closes the sound device by itself. So by a minute
   // nothing is cut off, and waking opens the device no more often than before.
   const IDLE_MS = 60000;
-  // How long the engine rests before it tries a sound output that failed again.
+  // How long the engine rests before it tries a sound output that failed
+  // again, and how long it gives one that hasn't answered. Headphones can
+  // take two seconds, and Chromium waits five after the Mac has slept.
   const RETRY_MS = 1000;
+  const START_MS = 10000;
+  // Not in Firefox: its players don't wait for the context, so the start of
+  // the next song would be lost while the sound device opens. Nor in an old
+  // Chromium, which doesn't say when the sound output has failed.
+  const SLEEPS = !FIREFOX && 'onerror' in (window.AudioContext?.prototype ?? {});
 
   let audioContext = null;
   let impulseResponse = null;
@@ -131,8 +138,8 @@
   let mediaProcessTimer = null;
   // Whether this engine, and not the browser, has suspended the context.
   let asleep = false;
-  let sleepTimer = null;
-  let retryAt = 0;
+  // When it was last all right: running for a song, just woken or changed.
+  let fineAt = 0;
 
   let currentSettings = { ...NEUTRAL_SETTINGS };
   let effectEnabled = false;
@@ -354,28 +361,13 @@
     return [...activePipelines.keys()].some((media) => !media.paused && !media.ended);
   }
 
-  function wake() {
-    if (!audioContext || (!asleep && audioContext.state !== 'suspended')) return;
-    asleep = false;
-    audioContext.resume().catch(() => {});
-    sleepWhenIdle();
-  }
-
   // For whatever may mean that a song starts. The engine's own sleep ends
   // only if one does; a context the browser holds back is always asked for.
   function resumeAudioContext() {
-    if (!asleep || somethingPlays()) wake();
-  }
-
-  // Starts the wait before the context sleeps, from the beginning.
-  // Not in Firefox: its players don't wait for the context, so the start of
-  // the next song would be lost while the sound device opens.
-  function sleepWhenIdle() {
-    if (FIREFOX) return;
-    window.clearTimeout(sleepTimer);
-    sleepTimer = window.setTimeout(() => {
-      if (!somethingPlays() && audioContext.state === 'running') sleep();
-    }, IDLE_MS);
+    if (!audioContext || (asleep && !somethingPlays())) return;
+    if (asleep || audioContext.state === 'suspended') audioContext.resume().catch(() => {});
+    asleep = false;
+    fineAt = window.performance.now();
   }
 
   function sleep() {
@@ -383,13 +375,36 @@
     audioContext.suspend().catch(() => {});
   }
 
+  // The one rule: while a captured player plays, the context runs, and once
+  // none has for a minute, it sleeps. Asked with every check on the bridge,
+  // it goes by what the players and the context say of themselves then, and
+  // not by which events came or what was asked for before. So whatever went
+  // wrong, a song that plays gets its sound back by itself. Without the
+  // bridge there is no check, and the context isn't put to sleep.
+  function tendAudioContext() {
+    if (!SLEEPS || !audioContext) return;
+    const running = audioContext.state === 'running';
+    const sinceFine = window.performance.now() - fineAt;
+    if (!somethingPlays()) {
+      if (running && sinceFine >= IDLE_MS) sleep();
+    } else if (running && !asleep) {
+      fineAt = window.performance.now();
+    } else if (sinceFine >= (asleep ? RETRY_MS : START_MS)) {
+      // From the start: see handleOutputError.
+      if (!asleep) sleep();
+      resumeAudioContext();
+    }
+  }
+
   // When the sound output fails just as the context starts, Chromium doesn't
-  // try it again, whatever resume() asks, until the context is suspended. So
-  // the context goes back to sleep, and the check on the bridge wakes it if a
-  // song plays: after a rest, because the output may stay broken.
+  // try it again, whatever resume() asks, until the context is suspended.
+  // The rule does, after a rest, because the output may stay broken. It is
+  // asked here too, for a tab hidden so long that the check on the bridge runs
+  // once a minute, and a little late, so that the rest is over.
   function handleOutputError() {
-    retryAt = window.performance.now() + RETRY_MS;
     sleep();
+    fineAt = window.performance.now();
+    window.setTimeout(tendAudioContext, RETRY_MS + 100);
   }
 
   // The path each setting is scheduled to take, as the points it reaches:
@@ -437,7 +452,7 @@
     const played = kept.findLastIndex((point) => point.time <= context.currentTime);
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
     // Nor may it go to sleep partway through.
-    if (points.some((point) => point.value !== value)) sleepWhenIdle();
+    if (points.some((point) => point.value !== value)) fineAt = window.performance.now();
   }
 
   function smoothTo(param, value) {
@@ -624,7 +639,7 @@
     media.addEventListener('play', pipeline.playListener);
     pipeline.connected = true;
     activePipelines.set(media, pipeline);
-    resumeAudioContext();
+    if (asleep) resumeAudioContext();
     return true;
   }
 
@@ -637,7 +652,6 @@
     media.removeEventListener('play', pipeline.playListener);
     pipeline.connected = false;
     activePipelines.delete(media);
-    sleepWhenIdle();
   }
 
   function cleanRemovedPipelines() {
@@ -656,7 +670,8 @@
 
     if (!audioContext) {
       audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      if (!FIREFOX) audioContext.addEventListener('error', handleOutputError);
+      fineAt = window.performance.now();
+      if (SLEEPS) audioContext.addEventListener('error', handleOutputError);
     }
     resumeAudioContext();
 
@@ -750,8 +765,6 @@
 
       // Reused media elements often reset playbackRate when a new track starts.
       media.addEventListener('play', pipeline.playListener);
-      media.addEventListener('playing', resumeAudioContext);
-      for (const type of ['pause', 'ended', 'emptied']) media.addEventListener(type, sleepWhenIdle);
 
       return pipeline;
     } catch (error) {
@@ -941,9 +954,7 @@
     if (bridgeCheckTimer !== null) return;
 
     bridgeCheckTimer = window.setInterval(() => {
-      // Something else in the page can keep a player's events from this
-      // engine, and a song must not stay silent for it.
-      if (asleep && window.performance.now() >= retryAt) resumeAudioContext();
+      tendAudioContext();
       if (bridgeAnswers()) return;
 
       window.clearInterval(bridgeCheckTimer);

@@ -264,6 +264,8 @@ class FakeAudioContext {
     return new FakeAudioNode('merger', this);
   }
 }
+// An old Chromium doesn't have it, and never says that the output failed.
+FakeAudioContext.prototype.onerror = null;
 
 async function createContentHarness(options = {}) {
   FakeAudioContext.instances = [];
@@ -309,13 +311,10 @@ async function createContentHarness(options = {}) {
   let timeSkipped = 0;
   const pageTime = () => performance.now() + timeSkipped;
   Object.defineProperty(window.performance, 'now', { configurable: true, value: pageTime });
-  // How far apart a repeating timer runs at least (letTimePassHidden).
-  let leastRepeat = 0;
   function addTimer(callback, delay, args, repeats) {
     const id = ++lastTimer;
     const start = () => {
-      const wait = repeats ? Math.max(delay, leastRepeat) : delay;
-      timers.set(id, { due: pageTime() + wait, run, repeat: repeats && start, handle: startTimer(run, wait) });
+      timers.set(id, { due: pageTime() + delay, run, handle: startTimer(run, delay) });
     };
     const run = () => {
       stopTimer(timers.get(id).handle);
@@ -417,20 +416,6 @@ async function createContentHarness(options = {}) {
     timeSkipped += Math.max(0, end - pageTime());
   }
 
-  // The same for minutes at a time, as in a tab that has been hidden for
-  // long: repeating timers run once a minute there. The engine's check on
-  // the extension would otherwise run 240 times.
-  async function letTimePassHidden(ms) {
-    leastRepeat = 60_000;
-    await letTimePass(ms);
-    leastRepeat = 0;
-    for (const [id, { repeat }] of [...timers]) {
-      if (!repeat) continue;
-      removeTimer(id);
-      repeat();
-    }
-  }
-
   // Turns the extension off as Chromium does: content.js stays in the page
   // without the extension. Resolves once the engine's next check has gone
   // unanswered, which turns the engine off.
@@ -480,7 +465,6 @@ async function createContentHarness(options = {}) {
     dispatch,
     dom,
     letTimePass,
-    letTimePassHidden,
     // Turns the extension off and on again without reloading the page, or
     // installs another copy of it (with the same options as the harness):
     // the old content script stays without the extension, as in Chromium,
