@@ -30,18 +30,93 @@
     "advisory": "GHSA-c859-jr93-m5j4",
     "package": "minimatch",
     "versions": [
-      "10.2.6"
+      "10.2.6",
+      "11.0.10"
     ],
-    "reason": "web-ext's FileFilter calls multimatch, which calls minimatch.match() and never minimatch.escape(), using only built-in ignore patterns and this repository's build paths. No multimatch release accepts minimatch 11 yet.",
+    "reason": "web-ext's FileFilter calls multimatch, which calls minimatch.match() and never minimatch.escape(), using only built-in ignore patterns and this repository's build paths. No multimatch release accepts minimatch 11 yet. ESLint's 11.0.10 already has the fix.",
     "reviewBy": "2027-03-15"
   },
   {
     "advisory": "GHSA-g3hv-75wg-m249",
     "package": "minimatch",
     "versions": [
-      "10.2.6"
+      "10.2.6",
+      "11.0.10"
     ],
-    "reason": "The slow path needs optimizationLevel 2 or more, which neither web-ext nor multimatch sets, and all patterns come from web-ext's defaults and this repository. The fix is in minimatch 11, which multimatch does not accept yet.",
+    "reason": "The slow path needs optimizationLevel 2 or more, which neither web-ext nor multimatch sets, and all patterns come from web-ext's defaults and this repository. The fix is in minimatch 11, which multimatch does not accept yet and ESLint's 11.0.10 already has.",
     "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-42h4-gpjh-8xhf",
+    "package": "domutils",
+    "versions": [
+      "3.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, runs removeSubsets() only on the single root of this repository's own built popup.html, never on many nodes or untrusted HTML. No cheerio release accepts domutils 4 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-qx47-vpjg-465w",
+    "package": "domutils",
+    "versions": [
+      "3.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, runs find() only to look for script tags in this repository's own built popup.html, which is small and shallow, never in untrusted HTML. No cheerio release accepts domutils 4 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-f3vc-4w2g-4762",
+    "package": "domutils",
+    "versions": [
+      "3.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, reads only script tags and their attributes from this repository's own built HTML and never calls getText(), textContent() or innerText(). No cheerio release accepts domutils 4 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-5pwf-qwq7-cwxj",
+    "package": "domutils",
+    "versions": [
+      "3.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, only looks for script tags in this repository's own built HTML and never calls findOne(), existsOne() or getElementById(). No cheerio release accepts domutils 4 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-pvqx-4ghw-x6gp",
+    "package": "domutils",
+    "versions": [
+      "3.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, only looks for script tags in this repository's own built HTML and never calls compareDocumentPosition() or uniqueSort(). No cheerio release accepts domutils 4 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-67qx-9g9r-35qr",
+    "package": "domutils",
+    "versions": [
+      "3.2.2"
+    ],
+    "reason": "addons-linter, through web-ext and cheerio, only looks for script tags in this repository's own built HTML and never reads a feed with getFeed(). No cheerio release accepts domutils 4 yet.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-wp8c-jm64-5g84",
+    "package": "parse5",
+    "versions": [
+      "7.3.0"
+    ],
+    "reason": "The crash needs two low surrogates in a row. addons-linter, through web-ext and cheerio, only parses this repository's own built HTML, read as UTF-8, which can't produce them. No cheerio release accepts parse5 8 yet; jsdom's own copy, 8.1.1, has the fix.",
+    "reviewBy": "2027-03-15"
+  },
+  {
+    "advisory": "GHSA-p9q2-3w37-w9wr",
+    "package": "minimatch",
+    "versions": [
+      "10.2.6",
+      "11.0.10"
+    ],
+    "reason": "Only ESLint's 11.0.10 is affected, and it only reads the short patterns in eslint.config.js and ESLint's defaults. The fix, 11.0.25, is newer than the 7 days .npmrc asks for until 2027-01-01. Update to it then and remove this entry.",
+    "reviewBy": "2027-01-08"
   }
 ]
