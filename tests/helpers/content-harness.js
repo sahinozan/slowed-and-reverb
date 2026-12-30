@@ -1,6 +1,8 @@
 'use strict';
 
+const assert = require('node:assert/strict');
 const fs = require('fs');
+const { performance } = require('node:perf_hooks');
 const { JSDOM } = require('jsdom');
 
 const { waitFor } = require('./browser-api');
@@ -263,6 +265,38 @@ async function createContentHarness(options = {}) {
     media.preservesPitch = true;
   }
 
+  // The page's timers, so that a test can let time pass on them without
+  // waiting for it (letTimePass). They also run by themselves, when their
+  // time comes.
+  const timers = new Map();
+  const startTimer = window.setTimeout.bind(window);
+  const stopTimer = window.clearTimeout.bind(window);
+  let lastTimer = 0;
+  let timeSkipped = 0;
+  const pageTime = () => performance.now() + timeSkipped;
+  function addTimer(callback, delay, args, repeats) {
+    const id = ++lastTimer;
+    const start = () => {
+      timers.set(id, { due: pageTime() + delay, run, handle: startTimer(run, delay) });
+    };
+    const run = () => {
+      stopTimer(timers.get(id).handle);
+      timers.delete(id);
+      if (repeats) start();
+      callback(...args);
+    };
+    start();
+    return id;
+  }
+  function removeTimer(id) {
+    if (timers.has(id)) stopTimer(timers.get(id).handle);
+    timers.delete(id);
+  }
+  window.setTimeout = (callback, delay = 0, ...args) => addTimer(callback, delay, args, false);
+  window.setInterval = (callback, delay = 0, ...args) => addTimer(callback, delay, args, true);
+  window.clearTimeout = removeTimer;
+  window.clearInterval = removeTimer;
+
   // jsdom leaves event.source unset, which both scripts check. Keeps the
   // messages between the two scripts and counts those that haven't arrived yet.
   const pageMessages = [];
@@ -328,13 +362,32 @@ async function createContentHarness(options = {}) {
     if (options.settle !== false) await waitFor(() => messagesOnTheWay === 0);
   }
 
+  // Lets `ms` pass on the page's timers at once: those due by then run in
+  // their order, each once the messages sent before it have arrived. Stops
+  // early once `until` holds.
+  async function letTimePass(ms, until = () => false) {
+    const end = pageTime() + ms;
+    for (;;) {
+      do await new Promise((resolve) => setTimeout(resolve, 0));
+      while (messagesOnTheWay > 0);
+      if (until()) return;
+      const [next] = [...timers.values()].filter(({ due }) => due <= end).sort((a, b) => a.due - b.due);
+      if (!next) break;
+      timeSkipped += Math.max(0, next.due - pageTime());
+      next.run();
+    }
+    timeSkipped += Math.max(0, end - pageTime());
+  }
+
   // Turns the extension off as Chromium does: content.js stays in the page
   // without the extension. Resolves once the engine's next check has gone
   // unanswered, which turns the engine off.
   async function turnOff() {
     delete window.chrome.runtime.id;
     const checked = bridgeChecks.length;
-    await waitFor(() => bridgeChecks.slice(checked).some((event) => !event.defaultPrevented));
+    const unanswered = () => bridgeChecks.slice(checked).some((event) => !event.defaultPrevented);
+    await letTimePass(1000, unanswered);
+    assert.ok(unanswered(), 'the engine never checked on the extension');
   }
 
   try {
@@ -359,10 +412,10 @@ async function createContentHarness(options = {}) {
       for (const listener of runtimeMessage.listeners) {
         listener(message, {}, (value) => {
           clearTimeout(timer);
-          setTimeout(() => {
+          letTimePass(PLAYER_CHANGE_SETTLE_MS).then(() => {
             FakeAudioContext.advance(advance);
             resolve(value);
-          }, PLAYER_CHANGE_SETTLE_MS);
+          }, reject);
         });
       }
     });
