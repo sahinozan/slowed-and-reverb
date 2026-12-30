@@ -565,10 +565,11 @@ test(`the demo's audio rests a minute after the song stops, and plays on from th
   await page.clock.install();
   await openHome(page, siteUrl);
   const state = () => page.evaluate(() => window.__playback.contexts[0].state);
-  const pause = async () => {
-    await page.locator('#play').click();
-    await expect.poll(async () => (await media(page)).paused).toBe(true);
-  };
+  // The minute starts with the song's pause event, a moment after the press.
+  const pause = () => page.evaluate(() => new Promise((resolve) => {
+    window.__playback.played[0].addEventListener('pause', () => resolve(), { once: true });
+    document.getElementById('play').click();
+  }));
   const rest = async () => {
     await page.clock.fastForward('01:00');
     await expect.poll(state).toBe('suspended');
@@ -594,11 +595,23 @@ test(`the demo's audio rests a minute after the song stops, and plays on from th
   await page.clock.fastForward('02:00');
   await playsOn();
 
-  // The echo can take 30 seconds to die away, and each pause has its own minute.
+  // The echo can take 30 seconds to die away, and each pause has its own
+  // minute: the last one's can't end just before the next one's event arrives.
   await pause();
   await page.clock.fastForward('00:45');
+  expect(await state(), 'the echo still sounds').toBe('running');
   await pressPlay();
-  await pause();
+  await page.evaluate(() => new Promise((resolve) => {
+    const [song] = window.__playback.played;
+    song.addEventListener('pause', (event) => {
+      event.stopImmediatePropagation();
+      resolve();
+    }, { capture: true, once: true });
+    song.pause();
+  }));
+  await page.clock.fastForward('00:45');
+  expect(await state(), 'the echo still sounds').toBe('running');
+  await page.evaluate(() => { window.__playback.played[0].dispatchEvent(new Event('pause')); });
   await page.clock.fastForward('00:45');
   expect(await state(), 'the echo still sounds').toBe('running');
   await rest();

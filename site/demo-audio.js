@@ -337,6 +337,7 @@ window.SRDemo = (function () {
     // Firefox's wouldn't wait for the context, and its first moment would be
     // lost, so that start goes through play() too.
     media.addEventListener('play', () => {
+      window.clearTimeout(restTimer);
       if (!resting) return;
       media.pause();
       play();
