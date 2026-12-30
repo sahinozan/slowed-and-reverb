@@ -87,9 +87,9 @@ const HOLD_MS = 600;
 // should have lost. A tone the stretch after such a change shouldn't have
 // is checked once the tail is over (ringingTones).
 const REVERB_TAIL_MS = 2000;
-// How long the engines keep the reverb after its last use (BRANCH_KEPT_MS,
-// the same in both). Read from the engine, so that the check of the reverb
-// coming back always waits until it is gone.
+// How long the engines keep the reverb in the graph after its last use
+// (BRANCH_KEPT_MS, the same in both). Read from the engine, so that the check
+// of the reverb coming back always waits until it is out.
 const REVERB_KEPT_MS = Number(/const BRANCH_KEPT_MS = (\d+);/.exec(fs.readFileSync(path.join(__dirname, '..', '..', 'extension', 'youtube-main.js'), 'utf8'))[1]);
 const EXCERPT_BEFORE_MS = 50;
 const EXCERPT_AFTER_MS = 400;
@@ -814,10 +814,13 @@ function defineRegression(browser) {
     }
 
     // The reverb coming into use while the song plays: turned up from 0 for
-    // the first time, and the effect turned back on after it was off for so
-    // long that the engine let the reverb go. Each time the engine builds it
-    // and puts it into the graph, which must not click, and the reverb has to
-    // be there: when the song stops, it rings on.
+    // the first time, when the engine builds it, and the effect turned back
+    // on after it was off for so long that the engine took the reverb out of
+    // the graph. Each time it is put into the graph, which must not click, and
+    // it has to be there: when the song stops, it rings on. The song isn't
+    // paused while the effect is off, because the engine then frees what the
+    // reverb holds, and the recorder can't be sure of a recording across that
+    // (emptyReverb in the engines, MAX_STALE_RUN in recorder-worklet.js).
     async function reverbInUseCheck(site, name, { keptMs = REVERB_KEPT_MS } = {}) {
       const page = await openSite(site);
       const span = await beginSpan(page, name);

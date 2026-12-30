@@ -374,9 +374,10 @@
 
   // Reverb and saturation are most of the work of the whole graph, and a
   // browser does it also when the gain after them is 0. So the equalizer
-  // leads to them only while the settings in `wanted` use them, and only then
-  // does the reverb hold its impulse response, which takes about 20 MB. (The
-  // echo costs next to nothing and always listens.)
+  // leads to them only while the settings in `wanted` use them. The reverb
+  // also holds about 20 MB, from its first use until the song is paused
+  // without it (emptyReverb). (The echo costs next to nothing and always
+  // listens.)
   //
   // One that was out of the graph starts empty: the reverb's tail builds up
   // over its first moments, as at the start of a song. So both stay for a
@@ -634,6 +635,15 @@
       stereoInput.connect(eqLow);
       eqLow.connect(eqMid);
       eqMid.connect(eqHigh);
+
+      // Frees the 20 MB the reverb holds, but never while the song plays.
+      // Chromium holds on to the graph for the milliseconds this takes, more
+      // on a slow computer. The sound goes on, but every audio worklet is told
+      // one and the same time for all it renders meanwhile.
+      const emptyReverb = () => {
+        convolver.buffer = null;
+      };
+
       // What the song itself and every effect are made from, also when an effect
       // is put into the graph later (branches, below).
       const equalized = eqHigh;
@@ -668,18 +678,20 @@
             slowToStart: true,
             startTimer: null,
             start() {
+              media.removeEventListener('pause', emptyReverb);
               // Each player has a context of its own. One made after the sound
               // output changed can run at another sample rate, and a convolver
               // refuses an impulse response made for a different one.
               if (impulseResponse?.sampleRate !== context.sampleRate) {
                 impulseResponse = createImpulseResponse(context);
               }
-              convolver.buffer = impulseResponse;
+              convolver.buffer ??= impulseResponse;
               equalized.connect(convolver);
             },
             stop() {
               equalized.disconnect(convolver);
-              convolver.buffer = null;
+              if (media.paused) emptyReverb();
+              else media.addEventListener('pause', emptyReverb, { once: true });
             }
           },
           saturation: {

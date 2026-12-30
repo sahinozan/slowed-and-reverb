@@ -394,6 +394,47 @@ describe('Spotify main-world audio engine', () => {
     assert.equal(engineWork.branchTimers.size, 0);
   });
 
+  // Freeing what the reverb holds stops the clock of every audio worklet for
+  // a moment in Chromium.
+  test('frees what an unused reverb holds only while no song plays', async () => {
+    const harness = setup();
+    harness.apply(true);
+    let paused = false;
+    Object.defineProperty(harness.media, 'paused', { configurable: true, get: () => paused });
+    const pause = () => {
+      paused = true;
+      harness.media.dispatchEvent(new harness.window.Event('pause'));
+    };
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const dry = { ...SETTINGS, reverb: 0, saturation: 0 };
+    const RESTING = { ...NEITHER, impulse: true };
+
+    // Out of the graph during the song, and back without being built again.
+    for (const [enabled, settings] of [[true, dry], [false, SETTINGS]]) {
+      harness.apply(enabled, settings);
+      await settle();
+      endBranchWait();
+      assert.deepEqual(atWork(), RESTING);
+      harness.apply(true);
+      await settle();
+      assert.deepEqual(atWork(), BOTH);
+    }
+    assert.equal(context.convolvers[0].builds, 1);
+    // One in use stays when the song is paused.
+    pause();
+    assert.deepEqual(atWork(), BOTH);
+    paused = false;
+
+    harness.apply(true, dry);
+    await settle();
+    endBranchWait();
+    assert.deepEqual(atWork(), RESTING);
+    pause();
+    assert.deepEqual(atWork(), NEITHER);
+  });
+
   // Every Spotify player has a context of its own, and a context runs at the
   // rate of the sound output it was made for. A convolver refuses an impulse
   // response made for another rate, and the player would stay silent.

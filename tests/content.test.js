@@ -364,6 +364,39 @@ describe('content script audio processing', () => {
     assert.equal(context.buffers.length, 1);
   });
 
+  // Freeing what the reverb holds stops the clock of every audio worklet for
+  // a moment in Chromium.
+  test('frees what an unused reverb holds only while no song plays', async (t) => {
+    const { harness, set, context, atWork } = await pageWith(t, SETTINGS);
+    let paused = false;
+    Object.defineProperty(harness.media, 'paused', { configurable: true, get: () => paused });
+    const pause = () => {
+      paused = true;
+      harness.media.dispatchEvent(new harness.window.Event('pause'));
+    };
+    const RESTING = { ...NEITHER, impulse: true };
+
+    // Out of the graph during the song, and back without being built again.
+    for (const [settings, enabled] of [[PLAIN, true], [SETTINGS, false]]) {
+      await set(settings, enabled);
+      await harness.letTimePass(BRANCH_KEPT_MS);
+      assert.deepEqual(atWork(), [RESTING]);
+      await set(SETTINGS);
+      assert.deepEqual(atWork(), [BOTH]);
+    }
+    assert.equal(context.convolvers[0].builds, 1);
+    // One in use stays when the song is paused.
+    pause();
+    assert.deepEqual(atWork(), [BOTH]);
+    paused = false;
+
+    await set(PLAIN);
+    await harness.letTimePass(BRANCH_KEPT_MS);
+    assert.deepEqual(atWork(), [RESTING]);
+    pause();
+    assert.deepEqual(atWork(), [NEITHER]);
+  });
+
   // In Firefox a change scheduled in the task that builds the reverb jumps
   // (countInTask in content-harness.js).
   test('builds the reverb in a task that schedules no change', async (t) => {
