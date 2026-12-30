@@ -68,12 +68,11 @@ the credit and a note that the clip was changed, so both pages that play it
 carry a credit line with links to the source and the license. The exact edit
 is described in `assets/audio/CREDITS.txt`.
 
-`demo-audio.js` starts the song while it still downloads. Firefox's `<audio>`
-element does that with the MP3 itself. Chromium's waits for the whole file, so
-there the script hands it the MP3 in pieces, and then the whole song again and
-again, so it never jumps back to the start. Any other browser, Safari too,
-downloads the whole song first and loops it as WAV, because an `<audio>`
-element doesn't promise to loop an MP3 without a gap.
+`demo-audio.js` downloads and decodes the whole song, and loops it as WAV,
+because an `<audio>` element does not loop MP3 without a gap. In Chromium it
+starts earlier: there the script hands the browser the MP3 in pieces as they
+arrive. If that fails at any point, it loads the whole song as in every other
+browser.
 
 A new song needs a new file name, because browsers keep the old file for a week
 (`_headers`). Two numbers in the script change with it, and

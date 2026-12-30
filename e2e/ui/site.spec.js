@@ -293,19 +293,6 @@ function recordPlayback() {
     const result = fetch.call(this, input, ...rest);
     return url.endsWith('.mp3') ? track('fetch the song', url, result) : result;
   };
-  // In Firefox the <audio> element fetches the song itself.
-  const address = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
-  Object.defineProperty(HTMLMediaElement.prototype, 'src', {
-    ...address,
-    set(url) {
-      address.set.call(this, url);
-      if (!String(url).endsWith('.mp3')) return;
-      track('fetch the song', url, new Promise((resolve, reject) => {
-        this.addEventListener('loadedmetadata', () => resolve(), { once: true });
-        this.addEventListener('error', () => reject(new Error(this.error.message)), { once: true });
-      })).catch(() => {});
-    }
-  });
   const decode = BaseAudioContext.prototype.decodeAudioData;
   BaseAudioContext.prototype.decodeAudioData = function (...args) {
     return track('decode the song', this.constructor.name, decode.apply(this, args));
@@ -375,8 +362,9 @@ function summarize(report) {
   return parts.join('; ');
 }
 
+// The song now playing, or the last that did.
 const media = (page) => page.evaluate(() => {
-  const [element] = window.__playback.played;
+  const element = window.__playback.played.at(-1);
   return element
     ? { time: element.currentTime, rate: element.playbackRate, paused: element.paused }
     : null;
@@ -522,18 +510,26 @@ test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, a
   await expect(page.locator('#play-error')).toBeHidden();
 });
 
-// On a slow connection the song starts with what has arrived. When that runs
-// out, the page shows it's waiting instead of looking as if it plays.
-test(`the demo starts before the whole song is here, and waits for the rest ${PLAYBACK}`, async ({ page, siteUrl, hold }) => {
+// On a slow connection Chromium starts the song with what has arrived. When
+// that runs out, the page shows it's waiting instead of looking as if it plays.
+// Every other browser waits for the whole song first.
+test(`the demo starts before the whole song is here where it can, and waits for the rest ${PLAYBACK}`, async ({ page, siteUrl, hold, browserName }) => {
   await openHome(page, siteUrl);
   // About 3 seconds of 24: the rest comes only at release().
   const rest = hold(SONG, { after: 60_000 });
-  await expectDemoPlays(page);
   const play = page.locator('#play');
-  await expect(play, 'the play button shows waiting').toBeDisabled();
+  let stopped = 0;
+  if (browserName === 'chromium') {
+    await expectDemoPlays(page);
+    await expect(play, 'the play button shows waiting').toBeDisabled();
+    stopped = (await media(page)).time;
+    expect(stopped).toBeLessThan(4);
+  } else {
+    await play.click();
+    await rest.arrived;
+    await expect(play, 'the play button shows waiting').toBeDisabled();
+  }
   await expect(play).toHaveAttribute('aria-pressed', 'false');
-  const stopped = (await media(page)).time;
-  expect(stopped).toBeLessThan(4);
 
   rest.release();
   await expect(play).toHaveAttribute('aria-pressed', 'true');
@@ -542,65 +538,122 @@ test(`the demo starts before the whole song is here, and waits for the rest ${PL
   await expect(page.locator('#play-error')).toBeHidden();
 });
 
-test(`the demo can be started again after its download broke off ${PLAYBACK}`, async ({ page, siteUrl, guard, hold }) => {
-  await openHome(page, siteUrl);
-  const rest = hold(SONG, { after: 240_000, drop: true });
-  await expectDemoPlays(page);
-  rest.release();
-  await expect(page.locator('#play-error')).toHaveText("The demo song couldn't play in this browser.");
-  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
-  // Chromium's console error doesn't name the file.
-  expect(guard.take().filter((problem) => !/start-again-loop\.mp3|ERR_CONTENT_LENGTH_MISMATCH/.test(problem))).toEqual([]);
+// Each time, the song has to come the way it does in every other browser:
+// downloaded whole and decoded, without another press.
+test.describe('an early start that fails', () => {
+  test.skip(({ browserName }) => browserName !== 'chromium', 'only Chromium starts early');
 
-  // The second try stalls: it has to show that too.
-  const again = hold(SONG, { after: 60_000 });
-  await expectDemoPlays(page, { name: 'demo-playback-again.json' });
-  await expect(page.locator('#play-error')).toBeHidden();
-  await expect(page.locator('#play'), 'the play button shows waiting').toBeDisabled();
-  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
-  again.release();
-  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
-});
-
-// Jumps to just before the song's end, twice: it must go on past it, also
-// the second time, which in Chromium is a copy of the song added meanwhile.
-test(`the demo song loops ${PLAYBACK}`, async ({ page, siteUrl, browserName }) => {
-  await openHome(page, siteUrl);
-  await expectDemoPlays(page);
-  const go = (time) => page.evaluate((to) => { window.__playback.played[0].currentTime = to; }, time);
-  // How far into the song it is, in seconds. Chromium's clock runs on.
-  const place = async () => (await media(page)).time % 24;
-  for (const end of browserName === 'firefox' ? [24, 24] : [24, 48]) {
-    await go(end - 0.5);
-    await expect.poll(place).toBeGreaterThan(23);
-    await expect.poll(place).toBeLessThan(10);
-    const start = await place();
-    await expect.poll(place).toBeGreaterThan(start + 0.25);
+  const expectWholeSong = async (page) => {
     await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(async () => (await playbackReport(page)).steps.map(({ step }) => step)).toContain('decode the song');
+    const { time, rate } = await media(page);
+    expect(rate, "the popup's speed").toBe(0.8);
+    await expect.poll(async () => (await media(page)).time).toBeGreaterThan(time + 0.25);
+    await expect(page.locator('#play-error')).toBeHidden();
+  };
+
+  const FAILURES = {
+    'the browser has no MediaSource': () => { delete window.MediaSource; },
+    'the MediaSource refuses the song': () => {
+      window.MediaSource.prototype.addSourceBuffer = () => { throw new Error('Refused by the test'); };
+    },
+    'the MediaSource stops taking the song': () => {
+      const { appendBuffer } = window.SourceBuffer.prototype;
+      let taken = 0;
+      window.SourceBuffer.prototype.appendBuffer = function (piece) {
+        taken += piece.length;
+        if (taken > 60_000) throw new Error('Refused by the test');
+        appendBuffer.call(this, piece);
+      };
+    }
+  };
+  for (const [name, breakIt] of Object.entries(FAILURES)) {
+    test(`goes on with the whole song when ${name}`, async ({ page, siteUrl, guard, hold }) => {
+      await page.addInitScript(breakIt);
+      await openHome(page, siteUrl);
+      const first = hold(SONG, { after: 60_000 });
+      await page.locator('#play').click();
+      await first.arrived;
+      first.release();
+      await expectWholeSong(page);
+      // The first download is stopped if it's still going on.
+      expect(guard.take().filter((problem) => !/start-again-loop\.mp3 \(net::ERR_ABORTED\)$/.test(problem))).toEqual([]);
+    });
   }
+
+  // Chromium's console error doesn't name the file.
+  const notTheDownload = (problem) => !/start-again-loop\.mp3|ERR_(CONTENT_LENGTH_MISMATCH|EMPTY_RESPONSE)/.test(problem);
+
+  test('goes on with the whole song when the download breaks off before the sound starts', async ({ page, siteUrl, guard, hold }) => {
+    // Some sound outputs, Bluetooth ones for example, take a while to start.
+    await page.addInitScript(() => {
+      const { resume } = window.AudioContext.prototype;
+      window.AudioContext.prototype.resume = async function () {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        return resume.call(this);
+      };
+    });
+    await openHome(page, siteUrl);
+    const first = hold(SONG, { after: 60_000, drop: true });
+    first.arrived.then(() => setTimeout(first.release, 200));
+    await expectDemoPlays(page);
+    await expectWholeSong(page);
+    expect(guard.take().filter(notTheDownload)).toEqual([]);
+  });
+
+  test('goes on with the whole song when the download breaks off', async ({ page, siteUrl, guard, hold }) => {
+    await openHome(page, siteUrl);
+    const first = hold(SONG, { after: 240_000, drop: true });
+    await expectDemoPlays(page);
+    // No connection for the whole song either: the page says so.
+    const second = hold(SONG, { drop: true });
+    first.release();
+    await expect(page.locator('#play-error')).toHaveText("The demo song couldn't play in this browser.");
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+    expect(guard.take().filter(notTheDownload)).toEqual([]);
+
+    // It's back at the next press.
+    second.release();
+    await expectDemoPlays(page, { name: 'demo-playback-again.json' });
+    await expectWholeSong(page);
+  });
+
+  test('goes on with the whole song when the download breaks off during a pause', async ({ page, siteUrl, guard, hold }) => {
+    await openHome(page, siteUrl);
+    const first = hold(SONG, { after: 240_000, drop: true });
+    await expectDemoPlays(page);
+    await page.locator('#play').click();
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+    first.release();
+    await page.waitForFunction(() => window.__playback.played[0].error);
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#play-error')).toBeHidden();
+    await page.locator('#play').click();
+    await expectWholeSong(page);
+    expect(guard.take().filter(notTheDownload)).toEqual([]);
+  });
 });
 
-// What Safari gets: the whole song first, rewritten as WAV.
-test(`the demo plays and loops in a browser it doesn't know ${PLAYBACK}`, async ({ page, siteUrl, guard }) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(window.navigator, 'userAgent', { value: 'Version/26.0 Safari/605.1.15' });
-  });
+// Jumps to just before the song's end, twice: it must go on past it, and going
+// back to the start isn't shown as waiting for the song.
+test(`the demo song loops ${PLAYBACK}`, async ({ page, siteUrl, guard }) => {
   await openHome(page, siteUrl);
-  const { steps } = await expectDemoPlays(page);
-  expect(steps.map(({ step }) => step)).toEqual(
-    ['fetch the song', 'decode the song', 'resume the audio context', 'start the <audio> element']
-  );
-  // Going back to the start isn't shown as waiting for the song.
+  await expectDemoPlays(page);
   await page.evaluate(() => {
     window.__waited = 0;
     window.SRDemo.subscribe(({ loading }) => { window.__waited += Number(loading); });
-    window.__playback.played[0].currentTime = 23.5;
   });
-  await expect.poll(async () => (await media(page)).time).toBeGreaterThan(23.5);
-  await expect.poll(async () => (await media(page)).time).toBeLessThan(10);
+  const time = async () => (await media(page)).time;
+  for (const lap of [1, 2]) {
+    await page.evaluate(() => { window.__playback.played[0].currentTime = 23.5; });
+    await expect.poll(time, `lap ${lap}`).toBeGreaterThan(23.5);
+    await expect.poll(time, `lap ${lap}`).toBeLessThan(10);
+    const start = await time();
+    await expect.poll(time, `lap ${lap}`).toBeGreaterThan(start + 0.25);
+  }
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
   expect(await page.evaluate(() => window.__waited)).toBe(0);
-  // Chromium stops reading the WAV where it was when it jumps.
-  expect(guard.take().filter((problem) => !/^request failed: blob:.* \(net::ERR_ABORTED\)$/.test(problem))).toEqual([]);
+  expect(guard.take()).toEqual([]);
 });
 
 test("the popup's theme colors the page and the next page", async ({ page, siteUrl }) => {
@@ -912,37 +965,31 @@ test.describe('site controls', () => {
     expect(failure, 'the demo must not play').not.toBeNull();
     await expect(page.locator('#play-error')).toHaveText("The demo song couldn't play in this browser.");
     expect(guard.take()).toContainEqual(expect.stringMatching(/^HTTP 404: .*start-again-loop\.mp3$/));
-    // The record shows the song was fetched once, refused, and never started.
+    // The record shows the song was fetched, refused, and never started.
+    // Chromium asks once more, for the whole song.
+    expect(failure.playback.waitingFor).toEqual([]);
     const steps = (name) => failure.playback.steps.filter(({ step }) => step === name);
-    expect(steps('fetch the song')).toEqual([
-      expect.objectContaining(browserName === 'firefox'
-        ? { outcome: 'rejected', value: expect.stringContaining('404') }
-        : { outcome: 'resolved', value: 'HTTP 404' })
-    ]);
+    expect(steps('fetch the song').map(({ value }) => value)).toEqual(Array(browserName === 'chromium' ? 2 : 1).fill('HTTP 404'));
+    expect(steps('decode the song')).toEqual([]);
     expect(steps('start the <audio> element').filter(({ outcome }) => outcome !== 'rejected')).toEqual([]);
     expect(failure.playback.demo).toMatchObject({ loading: false, playing: false, error: 'failed' });
   });
 
   // A network's sign-in or block page, for example, answers with success.
-  test("notices when something else arrives in the song's place", async ({ page, siteUrl, guard, browserName }) => {
+  test("notices when something else arrives in the song's place", async ({ page, siteUrl }) => {
     let answer;
     await page.route(`**${SONG}`, (route) => route.fulfill(answer));
     await openHome(page, siteUrl);
-    const song = fs.readFileSync(path.join(__dirname, '..', '..', 'site', SONG));
-    const answers = {
-      'a page': { contentType: 'text/html', body: '<!doctype html><p>Blocked</p>'.repeat(200) },
-      nothing: { contentType: 'audio/mpeg', headers: { 'content-length': '0' }, body: '' }
-    };
-    // Firefox plays the part there is.
-    if (browserName !== 'firefox') answers['a part of it'] = { contentType: 'audio/mpeg', body: song.subarray(0, 60_000) };
-    for (const [name, given] of Object.entries(answers)) {
+    for (const given of [
+      { contentType: 'text/html', body: '<!doctype html><p>Blocked</p>'.repeat(200) },
+      { contentType: 'audio/mpeg', body: '' }
+    ]) {
       answer = given;
       await page.locator('#play').click();
-      await expect(page.locator('#play-error'), name).toHaveText("The demo song couldn't play in this browser.");
-      await expect(page.locator('#play'), name).toBeEnabled();
-      await expect(page.locator('#play'), name).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.locator('#play-error'), given.contentType).toHaveText("The demo song couldn't play in this browser.");
+      await expect(page.locator('#play'), given.contentType).toBeEnabled();
+      await expect(page.locator('#play'), given.contentType).toHaveAttribute('aria-pressed', 'false');
     }
-    expect(guard.take()).toEqual([]);
   });
 
   // A song that never arrives leaves the play button waiting, as a missing

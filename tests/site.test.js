@@ -101,9 +101,9 @@ describe('website', () => {
     assert.ok(fs.existsSync(path.join(siteRoot, 'assets', 'audio', 'CREDITS.txt')));
   });
 
-  // Chromium is given the MP3 again and again, each copy placed right after
-  // the last, so the script has to know where in the file the song starts and
-  // ends. The encoder wrote that into the file's first frame.
+  // Chromium is given the MP3 as it arrives, so the script has to know which
+  // part of it is the silence an encoder puts around a song: it would be heard
+  // at every loop. The encoder wrote that into the file's first frame.
   test("the demo's script knows where its song starts and ends", () => {
     const song = fs.readFileSync(path.join(siteRoot, 'assets', 'audio', 'start-again-loop.mp3'));
     const info = song.indexOf('Info');
