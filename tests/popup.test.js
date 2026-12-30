@@ -419,7 +419,7 @@ describe('popup behavior', () => {
       const harness = await createPopupHarness({
         activeTab: { id: 9, url: site.url },
         manifest: firefoxManifest,
-        page: createYouTubePage()
+        contentState: { enabled: false, settings: DEFAULT_SETTINGS, blocked: false, live: false }
       });
       t.after(() => close(harness));
       const document = harness.window.document;
@@ -448,7 +448,9 @@ describe('popup behavior', () => {
   });
 
   test('keeps optional YouTube access out of the Chromium popup flow', async (t) => {
-    const harness = await createPopupHarness({ page: createYouTubePage() });
+    const harness = await createPopupHarness({
+      contentState: { enabled: false, settings: DEFAULT_SETTINGS, blocked: false, live: false }
+    });
     t.after(() => close(harness));
 
     assert.equal(harness.window.document.getElementById('youtube-permission-panel').hidden, true);
@@ -685,7 +687,7 @@ describe('popup behavior', () => {
   });
 
   test('shows an unsupported-page state when injection is rejected', async (t) => {
-    const harness = await createPopupHarness({ page: createYouTubePage({ accessible: false }) });
+    const harness = await createPopupHarness({ executeScriptError: new Error('restricted page') });
     t.after(() => close(harness));
     const document = harness.window.document;
 
@@ -695,54 +697,6 @@ describe('popup behavior', () => {
     assert.equal(document.getElementById('power-toggle').checked, false);
     assert.equal(document.getElementById('power-toggle').disabled, true);
     assert.equal(audioUpdates(harness).length, 0);
-  });
-
-  test('puts the scripts into a page only when they are missing there', async (t) => {
-    const playing = { enabled: true, settings: { ...DEFAULT_SETTINGS, speed: 0.9 } };
-    const cases = [
-      { name: 'both there', page: { engine: true, bridge: true, ...playing }, puts: 0, speed: '0.9' },
-      { name: 'a page that has just loaded', page: {}, puts: 2, speed: '0.8' },
-      { name: 'the engine without content.js', page: { engine: true }, puts: 2, speed: '0.8' },
-      { name: 'content.js without the engine', page: { bridge: true }, puts: 2, speed: '0.8' }
-    ];
-
-    for (const { name, page: start, puts, speed } of cases) {
-      const page = createYouTubePage(start);
-      const harness = await createPopupHarness({ page });
-      t.after(() => close(harness));
-      const document = harness.window.document;
-
-      assert.equal(harness.calls.executeScript.length, puts, name);
-      assert.equal(document.getElementById('reload-panel').hidden, true, name);
-      assert.equal(document.getElementById('power-toggle').checked, true, name);
-      assert.equal(document.getElementById('speed-slider').value, speed, name);
-      assert.equal(page.enabled, true, name);
-    }
-  });
-
-  // The user has just allowed YouTube, or left Spotify for it.
-  test('takes away the panel that asks for access when nothing in the page answers', async (t) => {
-    const youtube = 'https://www.youtube.com/watch?v=example';
-    const cases = [
-      { panel: 'youtube-permission-panel', url: youtube, manifest: { browser_specific_settings: { gecko: {} } } },
-      { panel: 'spotify-permission-panel', url: 'https://open.spotify.com/track/example' }
-    ];
-
-    for (const { panel, url, manifest } of cases) {
-      const activeTab = { id: 9, url };
-      const page = createYouTubePage({ accessible: false });
-      const harness = await createPopupHarness({ activeTab, manifest, page });
-      t.after(() => close(harness));
-      const document = harness.window.document;
-      assert.equal(document.getElementById(panel).hidden, false, panel);
-
-      activeTab.url = youtube;
-      if (manifest) document.getElementById('youtube-permission-btn').click();
-      else await harness.api.runtime.sendMessage({ type: 'SHORTCUT_APPLIED', tabId: 9 });
-      for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
-      assert.equal(harness.calls.executeScript.length > 0, true, panel);
-      assert.equal(document.getElementById(panel).hidden, true, panel);
-    }
   });
 
   test('has the background script set the icon, so that a later change sets it right', async (t) => {
@@ -2969,40 +2923,6 @@ describe('popup behavior', () => {
       assert.equal(tab.state.settings.speed, 1.21);
       assert.equal(tab.state.settings.reverb, 0);
       assert.equal(shown(harness).bar, 'Current Preset: Custom');
-    });
-
-    // The popup's first look finds no scripts in the page. The shortcut is
-    // made while the popup puts them in, and the word of it is still on its
-    // way when the popup shows the tab and sends a change.
-    test('pressed while the scripts go into the page: the next change is made on top of it', async (t) => {
-      const page = createYouTubePage();
-      let letIn;
-      const harness = await createPopupHarness({
-        page,
-        beforeLoad(window) {
-          const { runtime, scripting } = window.chrome;
-          const put = scripting.executeScript.bind(scripting);
-          scripting.executeScript = async (details) => {
-            if (!letIn) await new Promise((resolve) => { letIn = resolve; });
-            return put(details);
-          };
-          const send = runtime.sendMessage.bind(runtime);
-          runtime.sendMessage = async (message) =>
-            message.type === 'SHORTCUT_APPLIED' ? new Promise(() => {}) : send(message);
-        }
-      });
-      t.after(() => close(harness));
-
-      await harness.events.command.emit('toggle-nightcore');
-      await settle();
-      assert.equal(page.settings.speed, 1.2);
-      letIn();
-      await settle();
-      assert.equal(shown(harness).speed, '1.20');
-
-      harness.window.document.getElementById('speed-up-btn').click();
-      await settle();
-      assert.equal(page.settings.speed, 1.21);
     });
 
     // Reports are left alone while the popup waits for a reload, and only

@@ -84,8 +84,7 @@ function startServer(extraRoutes = new Map()) {
 //   Spotify bridge send them: `enabled: false`, `blocked` with a
 //   `blockReason`, `pending` with `playerDetected`, `effectsUnavailable`,
 //   `live`. APPLY_TO_TAB answers with the same status.
-// - `injects: false`: the scripts can't be injected into the page, so
-//   nothing in it answers GET_STATE either.
+// - `injects: false`: the scripts can't be injected into the page.
 // - `answers: false`: nothing in the page answers GET_STATE.
 // - `answers: 'held'`: the page's answer to GET_STATE waits until the test
 //   calls `window.letTabAnswer()`.
@@ -190,7 +189,7 @@ function installPopupBrowserMock({
       },
       sendMessage: async (_tabId, message) => {
         if (message.type !== 'GET_STATE') return { success: true };
-        if (!answers || !injects) throw new Error('Preview: nothing in the page answered');
+        if (!answers) throw new Error('Preview: nothing in the page answered');
         // The answer says what the tab was set to when it was asked.
         const answer = { ...tabState };
         await heldAnswer;

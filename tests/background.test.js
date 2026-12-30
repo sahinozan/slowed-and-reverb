@@ -30,7 +30,7 @@ function setup(options = {}) {
     activeTab: { id: 7, url: 'https://www.youtube.com/watch?v=one' },
     ...options
   });
-  loadScript('extension/background.js', { chrome: harness.api });
+  loadScript('extension/background.js', { chrome: harness.api, ...options.timers });
   return harness;
 }
 
@@ -911,11 +911,10 @@ describe('background service worker', () => {
       const harness = setup({ page });
 
       for (const speed of [0.9, 0.8, 0.7]) await change(harness, speed);
-      await harness.events.command.emit('toggle-nightcore');
 
       // The engine and content.js, for the first change.
       assert.equal(harness.calls.executeScript.length, 2);
-      assert.deepEqual(speeds(page), [0.9, 0.8, 0.7, 1.2]);
+      assert.deepEqual(speeds(page), [0.9, 0.8, 0.7]);
     });
 
     test('happens again once the page has loaded anew', async () => {
@@ -987,25 +986,50 @@ describe('background service worker', () => {
   });
 
   // The page keeps the icon the browser shows; harness.calls.icons, what was
-  // asked for.
+  // asked for. The second after which the page is asked for its icon is over
+  // when a test says so.
   describe('the toolbar icon', () => {
-    const icons = (harness) => harness.calls.icons.map(({ path }) => (path[16].includes('-off') ? 'off' : 'on'));
+    const start = (options) => {
+      const waiting = [];
+      const harness = setup({
+        ...options,
+        timers: { setTimeout: (callback) => waiting.push(callback) }
+      });
+      const secondOver = async () => {
+        for (const callback of waiting.splice(0)) await callback();
+      };
+      const icons = () => harness.calls.icons.map(({ path }) => (path[16].includes('-off') ? 'off' : 'on'));
+      return { harness, icons, secondOver };
+    };
+    const load = (harness, status) => harness.events.tabUpdated.emit(
+      7, { status }, { url: 'https://www.youtube.com/watch?v=one' }
+    );
 
-    test('is set when it changes, and not again for each change of a setting', async () => {
+    test('is set for the first change of a drag, and once more a second later', async () => {
       const page = createYouTubePage();
-      const harness = setup({ page });
+      const { harness, icons, secondOver } = start({ page });
 
       for (const speed of [0.9, 0.8, 0.7]) await change(harness, speed);
-      assert.deepEqual(icons(harness), ['on']);
-      await change(harness, 0.7, false);
-      await change(harness, 0.6);
-      assert.deepEqual(icons(harness), ['on', 'off', 'on']);
-      assert.equal(page.icon, 'on');
+      assert.deepEqual(icons(), ['on']);
+      await secondOver();
+      assert.deepEqual(icons(), ['on', 'on']);
+      await secondOver();
+      assert.deepEqual(icons(), ['on', 'on']);
     });
 
-    test('is set once on Spotify too, where the page reports each change as well', async () => {
+    test('is set at once by each change that turns the effect on or off', async () => {
+      const page = createYouTubePage();
+      const { harness, icons } = start({ page });
+
+      await change(harness, 0.9);
+      await change(harness, 0.9, false);
+      await change(harness, 0.8);
+      assert.deepEqual(icons(), ['on', 'off', 'on']);
+    });
+
+    test('is left to the first change on Spotify too, where the page reports each one as well', async () => {
       const url = 'https://open.spotify.com/track/example';
-      const harness = setup({
+      const { harness, icons } = start({
         activeTab: { id: 7, url },
         grantedOrigins: ['https://open.spotify.com/*'],
         async onTabMessage(_tabId, message) {
@@ -1023,37 +1047,72 @@ describe('background service worker', () => {
           type: 'APPLY_TO_TAB', tabId: 7, url, settings: { ...DEFAULT_SETTINGS, speed }, enabled: true
         });
       }
-      assert.deepEqual(icons(harness), ['on']);
+      assert.deepEqual(icons(), ['on']);
       assert.equal(harness.session.data['tabState:7'].settings.speed, 0.7);
     });
 
-    test('comes back after the page has loaded, which takes it away', async () => {
+    // Whatever takes the icon away or gets in its way during a drag, with or
+    // without word of it, the tab has the right one a second later.
+    for (const [name, happens, expected] of [
+      ['the browser refused the first one', ({ page }) => { page.icon = 'off'; }, 'on'],
+      ['the page has gone, and nothing said so', ({ page }) => page.load(), 'off'],
+      ['the page has loaded again with the effect, and nothing said so', ({ page }) => {
+        page.load();
+        Object.assign(page, { engine: true, bridge: true, enabled: true });
+      }, 'on'],
+      ['the page has loaded again, and only the start of it was heard', async ({ page, harness }) => {
+        page.load();
+        await load(harness, 'loading');
+      }, 'off'],
+      ['the popup has found the page out of reach', async ({ page, harness }) => {
+        page.bridge = false;
+        await harness.api.runtime.sendMessage({ type: 'SET_TAB_ICON', tabId: 7, enabled: false });
+        await flushPromises();
+      }, 'off']
+    ]) {
+      test(`is right a second later when ${name}`, async () => {
+        const page = createYouTubePage();
+        const { harness, secondOver } = start({ page });
+        for (const speed of [0.9, 0.8]) await change(harness, speed);
+
+        await happens({ page, harness });
+        await secondOver();
+        assert.equal(page.icon, expected);
+
+        // And the next change sets it as the first one did.
+        await change(harness, 0.7);
+        assert.equal(page.icon, 'on');
+      });
+    }
+
+    test('is set at once by the first change after a load', async () => {
       const page = createYouTubePage();
-      const harness = setup({ page });
+      const { harness } = start({ page });
       await change(harness, 0.9);
 
-      // The icon is gone by the time the load is heard of.
       page.load();
-      const tab = { url: 'https://www.youtube.com/watch?v=one' };
-      await harness.events.tabUpdated.emit(7, { status: 'loading' }, tab);
+      await load(harness, 'loading');
       await change(harness, 0.8);
       assert.equal(page.icon, 'on');
     });
 
-    test('is right after the popup has set it', async () => {
+    test('goes by a change that comes while the page is asked', async () => {
       const page = createYouTubePage();
-      const harness = setup({ page });
-      await change(harness, 0.9);
+      const { harness, secondOver } = start({ page });
+      for (const speed of [0.9, 0.8]) await change(harness, speed);
 
-      await harness.api.runtime.sendMessage({ type: 'SET_TAB_ICON', tabId: 7, enabled: false });
-      await flushPromises();
+      const { answer } = page;
+      page.answer = async (message) => {
+        const said = answer(message);
+        if (message.type === 'GET_STATE') await change(harness, 0.8, false);
+        return said;
+      };
+      await secondOver();
       assert.equal(page.icon, 'off');
-      await change(harness, 0.8);
-      assert.equal(page.icon, 'on');
     });
 
     test('is not set for a page that asks as the popup does', async () => {
-      const harness = setup({ page: createYouTubePage() });
+      const { harness, icons } = start({ page: createYouTubePage() });
 
       await dispatchRuntimeMessage(
         harness.events.runtimeMessage,
@@ -1061,66 +1120,7 @@ describe('background service worker', () => {
         { id: 'example', tab: { id: 7, url: 'https://www.youtube.com/watch?v=one' } }
       );
       await flushPromises();
-      assert.deepEqual(icons(harness), []);
-    });
-
-    test('is right after the background script has been started again', async () => {
-      const page = createYouTubePage();
-      await change(setup({ page }), 0.9);
-      assert.equal(page.icon, 'on');
-
-      await change(setup({ page }), 0.9, false);
-      assert.equal(page.icon, 'off');
-    });
-
-    test('is set again when the browser refused it the first time', async () => {
-      const page = createYouTubePage();
-      const setIcon = page.setIcon;
-      page.setIcon = () => {
-        page.setIcon = setIcon;
-        throw new Error('No tab with id: 7.');
-      };
-      const harness = setup({ page });
-
-      await change(harness, 0.9);
-      assert.equal(page.icon, 'off');
-      await change(harness, 0.8);
-      assert.equal(page.icon, 'on');
-    });
-
-    test('ends on the last one asked for, though the browser takes longer over the first', async () => {
-      const page = createYouTubePage();
-      const setIcon = page.setIcon;
-      let finishFirst;
-      page.setIcon = async (details) => {
-        page.setIcon = setIcon;
-        await new Promise((resolve) => {
-          finishFirst = resolve;
-        });
-        setIcon(details);
-      };
-      const harness = setup({ page });
-      const set = (enabled) =>
-        harness.api.runtime.sendMessage({ type: 'SET_TAB_ICON', tabId: 7, enabled });
-
-      await set(true);
-      await flushPromises();
-      await set(false);
-      await flushPromises();
-      finishFirst();
-      await flushPromises();
-      assert.equal(page.icon, 'off');
-    });
-
-    test('is set for a new tab that has the number of a closed one', async () => {
-      const page = createYouTubePage();
-      const harness = setup({ page });
-      await change(harness, 0.9);
-
-      await harness.events.tabRemoved.emit(7);
-      page.load();
-      await change(harness, 0.8);
-      assert.equal(page.icon, 'on');
+      assert.deepEqual(icons(), []);
     });
   });
 

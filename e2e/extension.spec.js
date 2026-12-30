@@ -322,10 +322,10 @@ test('says that a page is still loading, and shows the tab once it has loaded', 
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
 });
 
-// What background.js counts on: a page keeps its scripts, and a tab its icon,
-// until the page is loaded again. The browser doesn't tell which icon a tab
-// has, but it keeps and drops a tab's badge text together with the icon, so
-// here each icon that is set leaves its name as the badge.
+// What background.js counts on: a page keeps its scripts until it is loaded
+// again. The browser doesn't tell which icon a tab has, but it keeps and
+// drops a tab's badge text together with the icon, so here each icon that is
+// set leaves its name as the badge.
 test('puts the scripts into a page and sets the icon only when that is needed', async ({ extension }) => {
   const { serviceWorker } = extension;
   const url = `${extension.fixtureUrl}?changes`;
@@ -365,10 +365,9 @@ test('puts the scripts into a page and sets the icon only when that is needed', 
   try {
     await change(0.8);
     expect(await icon()).toBe('on');
-    const first = await asked();
-    expect(first.scripts).toBe(2);
     for (const speed of [0.85, 0.9, 0.95]) await change(speed);
-    expect(await asked()).toEqual(first);
+    // The second time is when the page is asked for its icon, a second later.
+    await expect.poll(asked).toEqual({ scripts: 2, icons: 2 });
 
     // Loaded again, the page has the settings back, and so has the tab its icon.
     await page.reload();

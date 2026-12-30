@@ -144,8 +144,8 @@ async function ensureContentScript(tabId) {
   }
 }
 
-// The background script sets the icon, since it remembers which one the tab
-// has (setTabIcon in background.js).
+// The background script sets it, so that an icon it still owes the tab
+// (setIconForChange in background.js) can't come after this one.
 function setTabIcon(tabId, enabled) {
   api.runtime.sendMessage({ type: 'SET_TAB_ICON', tabId, enabled }).catch(() => {});
 }
@@ -1712,38 +1712,39 @@ async function showActiveTab(current) {
         return;
       }
     }
-  }
 
-  let shortcut;
-  let reportsBefore;
-  // The tab's answer, or undefined when there is none.
-  const ask = async () => {
-    // It must not be from before a shortcut whose change is still being made.
-    shortcut = await waitForTab(tab.id);
-    if (!current()) return undefined;
-    reportsBefore = tabReports;
-    return api.tabs.sendMessage(tab.id, { type: 'GET_STATE' }).catch(() => undefined);
-  };
-
-  // The scripts are put into a YouTube page only when they are missing there,
-  // as in background.js (askYouTubeTab).
-  let state = await ask();
-  if (!current()) return;
-  if (!spotify && (state === undefined || state?.blockReason === 'unsupported')) {
     const injected = await ensureContentScript(tab.id);
     if (!current()) return;
-    if (injected) state = await ask();
-    if (!current()) return;
+    if (!injected) {
+      hideSpotifyPermissionPanel();
+      hideYouTubePermissionPanel();
+      setBlocked(true, 'unsupported');
+      setPowerUI(false);
+      setTabIcon(tab.id, false);
+      return;
+    }
   }
 
-  if (state === undefined) {
+  // The tab's answer must not be from before a shortcut whose change is
+  // still being made.
+  const shortcut = await waitForTab(tab.id);
+  if (!current()) return;
+
+  let state;
+  let answered = true;
+  const reportsBefore = tabReports;
+  try {
+    state = await api.tabs.sendMessage(tab.id, { type: 'GET_STATE' });
+  } catch {
+    answered = false;
+  }
+  if (!current()) return;
+
+  if (!answered) {
     setBlocked(true, spotify ? 'drm' : 'unsupported');
     if (spotify) {
       els.blockedBanner.hidden = true;
       showSpotifyPermissionPanel('reload');
-    } else {
-      hideSpotifyPermissionPanel();
-      hideYouTubePermissionPanel();
     }
     setPowerUI(false);
     setTabIcon(tab.id, false);
