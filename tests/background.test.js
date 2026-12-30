@@ -861,6 +861,46 @@ describe('background service worker', () => {
     assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
   });
 
+  // The page can stop the effect itself, on a song it can't change.
+  test('turns the icon off when the page reports that its effect has stopped', async () => {
+    const harness = setup();
+    const iconAfterReport = async (state) => {
+      await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'CONTENT_STATE_CHANGED', settings: SLOWED, origin: 'https://www.youtube.com', ...state },
+        { tab: { id: 7, url: 'https://www.youtube.com/watch?v=one' } }
+      );
+      await flushPromises();
+      const { tabId, path } = harness.calls.icons.at(-1);
+      return [harness.calls.icons.length, tabId, path[16]];
+    };
+
+    assert.deepEqual(await iconAfterReport({ enabled: true, processingActive: true }), [1, 7, 'assets/icon16.png']);
+    assert.deepEqual(await iconAfterReport({ enabled: false, processingActive: false }), [2, 7, 'assets/icon16-off.png']);
+    assert.equal(harness.session.data['tabState:7'].enabled, false);
+  });
+
+  // Of two quick loads, the second can come between the two injections of the
+  // first. content.js is then in the new page without the audio engine, and
+  // answers, but has nothing to restore the effect with.
+  test('puts the audio engine into a loaded page that has only content.js', async () => {
+    const engineIsIn = () => harness.calls.executeScript.some(({ files }) => files.includes('youtube-main.js'));
+    const harness = setup({
+      session: {
+        'tabState:7': { origin: 'https://www.youtube.com', enabled: true, settings: SLOWED }
+      },
+      onTabMessage: () => (engineIsIn()
+        ? { enabled: true, settings: SLOWED, blocked: false }
+        : { enabled: true, settings: SLOWED, blocked: true, blockReason: 'unsupported' })
+    });
+
+    for (const status of ['loading', 'complete']) {
+      await harness.events.tabUpdated.emit(7, { status }, { url: 'https://www.youtube.com/watch?v=example' });
+    }
+    assert.equal(engineIsIn(), true);
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+  });
+
   test('does not inject on navigation when a tab has no enabled state to restore', async () => {
     const harness = setup();
 
