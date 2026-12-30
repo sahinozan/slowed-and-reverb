@@ -25,7 +25,10 @@ async function launchWithExtension(tempRoot, extensionDir) {
     viewport: { width: 340, height: 600 },
     args: [
       `--disable-extensions-except=${extensionDir}`,
-      `--load-extension=${extensionDir}`
+      `--load-extension=${extensionDir}`,
+      // Keeps Chromium from asking macOS about the real camera and microphone,
+      // whose answer can hold up its quitting (see playwright.ui.config.js).
+      '--use-fake-device-for-media-stream'
     ]
   });
 

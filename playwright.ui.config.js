@@ -70,8 +70,15 @@ module.exports = defineConfig({
           chromiumSandbox: process.platform === 'darwin',
           // The website's demo plays, silently. No name outside this machine
           // resolves, so nothing can connect out even past the tests' own
-          // request blocking (e2e/ui/site.spec.js).
-          args: ['--mute-audio', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']
+          // request blocking (e2e/ui/site.spec.js). The camera and microphone
+          // are stand-ins: no test uses them, but Chromium otherwise asks
+          // macOS about the real ones, and it can't quit until macOS answers,
+          // which can take 20 seconds.
+          args: [
+            '--mute-audio',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+            '--use-fake-device-for-media-stream'
+          ]
         }
       }
     },
