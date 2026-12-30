@@ -13,8 +13,9 @@
 // compressor has them. The audio suite can't hear this: its song is two
 // quiet low tones.
 //
-// Each test takes the stage from one file as it is written there and
-// checks, at both common sample rates:
+// The three files that carry the stage carry the same text
+// (tests/limiter-stage.test.js), so the tests take each different text once.
+// The first checks, at both common sample rates:
 // - the stage leaves alone what is under the limiter's threshold, whatever
 //   its pitch: tones from 100 Hz to 18 kHz, white noise, and a bass note
 //   while bursts of treble play. The numbers are fixed, so the two browsers
@@ -26,10 +27,10 @@
 // - the stage's own check of the browser found what this test finds, and a
 //   compressor without the filters is left exactly as it was.
 //
-// A second test for each file connects a limiter before the stage's check
-// of the browser has answered, as an engine can in its first milliseconds.
-// It is given the filters then, and if the answer is no they have to come
-// out again, or peaks would get past the limiter and clip.
+// A second test connects a limiter before the stage's check of the browser
+// has answered, as an engine can in its first milliseconds. It is given the
+// filters then, and if the answer is no they have to come out again, or peaks
+// would get past the limiter and clip.
 //
 // A third is for the equalizer. A loud song is already close to the
 // limiter's threshold, so a band turned up crossed it, and the limiter
@@ -385,9 +386,13 @@ async function measureEqualizerBoost({ body, sampleRate, equalizer, boosts, step
 
 const toneAt = (measured, hz) => measured.tones.find((tone) => tone.hz === hz).gainDb;
 
-for (const file of LIMITER_STAGE_FILES) {
+// Each different stage with the files that carry it. A file whose stage
+// differs from the others' gets tests of its own.
+const STAGES = Map.groupBy(LIMITER_STAGE_FILES, (file) => limiterStageBody(limiterStage(fs.readFileSync(path.join(root, file), 'utf8'), file)));
+
+for (const [body, files] of STAGES) {
+  const file = files.join(', ');
   test(`the limiter in ${file} leaves treble under its threshold alone`, async ({ page }, testInfo) => {
-    const body = limiterStageBody(limiterStage(fs.readFileSync(path.join(root, file), 'utf8'), file));
     await page.goto('about:blank');
 
     for (const sampleRate of [44100, 48000]) {
@@ -430,7 +435,6 @@ for (const file of LIMITER_STAGE_FILES) {
   });
 
   test(`a limiter in ${file} connected before the browser has answered limits as one connected after`, async ({ page }, testInfo) => {
-    const body = limiterStageBody(limiterStage(fs.readFileSync(path.join(root, file), 'utf8'), file));
     await page.goto('about:blank');
 
     // Firefox is asked as it is. Chromium is asked only when the page says
@@ -448,7 +452,6 @@ for (const file of LIMITER_STAGE_FILES) {
   });
 
   test(`an equalizer boost gives the limiter in ${file} hardly more to do`, async ({ page }, testInfo) => {
-    const body = limiterStageBody(limiterStage(fs.readFileSync(path.join(root, file), 'utf8'), file));
     await page.goto('about:blank');
 
     for (const sampleRate of [44100, 48000]) {
