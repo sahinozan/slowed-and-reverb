@@ -1,7 +1,7 @@
 'use strict';
 
 // Checks how scripts/firefox-release.js picks the Firefox release for the
-// audio workflow's nightly runs from Mozilla's product-details, with the
+// audio workflow's weekly runs from Mozilla's product-details, with the
 // files as product-details gave them on November 7, 2026, trimmed.
 
 const assert = require('node:assert/strict');
