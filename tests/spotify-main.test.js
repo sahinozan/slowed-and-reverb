@@ -92,8 +92,8 @@ function setup(options = {}) {
   // speed jsdom has yet to report. The engine keeps the player's setter from
   // when it loads, so it uses this one. Since settle() waits for any timer,
   // the delays the engine asks for are kept for it and for tests to check.
-  // Its waits of a minute, before the audio context sleeps and before the
-  // effect's nodes leave the graph, end only when a test lets time pass.
+  // Its wait of a minute, before the audio context sleeps, ends only when a
+  // test lets time pass.
   const work = { timers: new Set(), rateReports: 0, delays: [], long: new Map(), now: 0 };
   engineWork = work;
   const { setTimeout: windowSetTimeout, clearTimeout: windowClearTimeout } = window;
@@ -936,45 +936,6 @@ describe('Spotify main-world audio engine', () => {
       for (let time = 0; time < 0.3; time += 0.01) {
         assert.deepEqual(outputGains(harness.context).map(({ gain }) => gain.valueAt(harness.context.currentTime + time)), after);
       }
-    });
-  }
-
-  for (const userAgent of [undefined, FIREFOX_USER_AGENT]) {
-    test(`takes the effect's nodes out of the graph a while after it is turned off${userAgent ? ', in Firefox too' : ''}`, async () => {
-      const harness = await playingHarness({ userAgent });
-      const { context } = harness;
-      const [source] = context.sources;
-      const [bypass, processed] = outputGains(context);
-      const leads = (node, target) => node.connections.some((connection) => connection.target === target);
-      const nodes = () => {
-        assert.ok(leads(source, bypass) && leads(bypass, context.destination));
-        return [bypass.gain.value, processed.gain.value, leads(source, context.gains[0]), leads(processed, context.destination)];
-      };
-
-      harness.apply(false);
-      await settle();
-      harness.letTimePass(MINUTE - 1000);
-      assert.deepEqual(nodes(), [1, 0, true, true]);
-      // The next song runs the engine again, which starts no new wait.
-      setPlayer(harness, {}, 'play', 'playing');
-      harness.letTimePass(1000);
-      assert.deepEqual(nodes(), [1, 0, false, true]);
-      harness.letTimePass(MINUTE);
-      assert.deepEqual(nodes(), [1, 0, false, false]);
-
-      // Back in the graph before the effect can be heard.
-      harness.apply(true);
-      assert.deepEqual(nodes(), [1, 0, true, true]);
-      await settle();
-      assert.deepEqual(nodes(), [0, 1, true, true]);
-
-      // Off and on again within the wait takes nothing out.
-      harness.apply(false);
-      harness.letTimePass(MINUTE / 2);
-      harness.apply(true);
-      await settle();
-      harness.letTimePass(5 * MINUTE);
-      assert.deepEqual(nodes(), [0, 1, true, true]);
     });
   }
 });

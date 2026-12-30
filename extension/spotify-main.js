@@ -112,12 +112,10 @@
   // first routed into the graph.
   const CAPTURE_SILENCE_SECONDS = FIREFOX ? 0.25 : 0;
   // How long nothing may have played before the engine lets the context sleep
-  // (sleepWhenIdle), and how long the effect may have been off before its
-  // nodes leave the graph (setEffectUsed). A paused song costs as much as one
-  // that plays. The longest echo takes about 30 seconds to die away, and after
-  // 30 seconds of silence Chromium closes the sound device by itself. So by a
-  // minute nothing is cut off, and waking opens the device no more often than
-  // before.
+  // (sleepWhenIdle). A paused song costs as much as one that plays. The
+  // longest echo takes about 30 seconds to die away, and after 30 seconds of
+  // silence Chromium closes the sound device by itself. So by a minute
+  // nothing is cut off, and waking opens the device no more often than before.
   const IDLE_MS = 60000;
 
   // The path each setting is scheduled to take, as the points it reaches:
@@ -386,32 +384,10 @@
     return merger;
   }
 
-  // The effect's nodes cost as much when they can't be heard. So once the
-  // effect has been off for a while the song no longer goes into them, and
-  // after that long again, with their echo and reverb long over, they leave
-  // the graph. Turned on again before that, the reverb has the song's last
-  // seconds in it, as if it had been on.
-  function setEffectUsed(pipeline, used) {
-    if (pipeline.effectUsed === used) return;
-    pipeline.effectUsed = used;
-    window.clearTimeout(pipeline.effectTimer);
-    if (used) {
-      // Connecting two nodes that are still connected changes nothing.
-      pipeline.source.connect(pipeline.stereoInput);
-      pipeline.processed.connect(pipeline.context.destination);
-      return;
-    }
-    pipeline.effectTimer = window.setTimeout(() => {
-      pipeline.source.disconnect(pipeline.stereoInput);
-      pipeline.effectTimer = window.setTimeout(() => pipeline.processed.disconnect(), IDLE_MS);
-    }, IDLE_MS);
-  }
-
   // Crossfades between the unchanged path and the effect. While the output
   // has to stay silent (a player change on its way, or a player just routed
   // in), both fade out, and the crossfade happens when the silence ends.
   function setPipelineEnabled(pipeline, active) {
-    setEffectUsed(pipeline, active);
     const { context } = pipeline;
     const now = context.currentTime;
     const silentUntil = pipeline.pendingPlayback ? Infinity : pipeline.quietUntil;
@@ -621,8 +597,6 @@
       const pipeline = {
         media,
         context,
-        source,
-        stereoInput,
         eqLow,
         eqMid,
         eqHigh,
@@ -639,8 +613,6 @@
         // gap when a player is first routed in, has passed by this time.
         quietUntil: context.currentTime + CAPTURE_SILENCE_SECONDS,
         pendingPlayback: null,
-        effectUsed: true,
-        effectTimer: null,
         // Whether this engine, and not the browser, has suspended the context.
         asleep: false,
         sleepTimer: null
