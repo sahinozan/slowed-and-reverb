@@ -216,29 +216,38 @@ describe('content script audio processing', () => {
   });
 
   // The reverb and the saturation are most of what the graph costs, also at
-  // 0, so each is in the graph only while it is in use and for 10 s after.
-  // (Some real time passes too, so the checks just before that leave 2 s.)
+  // 0, so each is in the graph only from its first use in a song.
   const PLAIN = { ...SETTINGS, reverb: 0, saturation: 0 };
-  const BRANCH_KEPT_MS = 10_000;
   const NEITHER = { reverb: 0, impulse: false, saturation: 0, echo: 2 };
-  const REVERB = { ...NEITHER, reverb: 1, impulse: true };
   const SATURATION = { ...NEITHER, saturation: 1 };
-  const BOTH = { ...REVERB, saturation: 1 };
+  const BOTH = { ...SATURATION, reverb: 1, impulse: true };
+  // Out of the graph, with nothing to build when it is used again.
+  const RESTING = { ...NEITHER, impulse: true };
 
   // A page with the effect on.
   async function pageWith(t, settings) {
     const harness = await createContentHarness();
     t.after(() => close(harness));
+    const { window } = harness;
     const set = (next, enabled = true, options) =>
       harness.dispatch({ type: 'UPDATE_AUDIO', settings: next, enabled }, options);
+    // Straight to the engine, with no time passing after it.
+    const send = (next, enabled = true) => window.dispatchEvent(
+      new window.MessageEvent('message', {
+        source: window,
+        data: { channel: 'SLOWED_REVERB_YOUTUBE', type: 'APPLY', settings: next, enabled }
+      })
+    );
+    const startSong = () => harness.media.dispatchEvent(new window.Event('play'));
     await set(settings);
-    return { harness, set, context: harness.getContext(), atWork: () => branchesAtWork(harness.getContext()) };
+    return { harness, set, send, startSong, context: harness.getContext(), atWork: () => branchesAtWork(harness.getContext()) };
   }
 
   test('never builds or feeds the reverb or the saturation for settings without them', async (t) => {
-    const { set, context, atWork } = await pageWith(t, { ...PLAIN, echo: 0 });
+    const { set, startSong, context, atWork } = await pageWith(t, { ...PLAIN, echo: 0 });
     assert.deepEqual(atWork(), [NEITHER]);
     await set(PLAIN);
+    startSong();
     await set(PLAIN, false);
     await set(PLAIN);
     assert.deepEqual(atWork(), [NEITHER]);
@@ -246,96 +255,52 @@ describe('content script audio processing', () => {
     assert.equal(context.buffers.length, 0);
   });
 
-  test('feeds the reverb and the saturation while they are in use and lets each go 10 s after', async (t) => {
-    const { harness, set, context, atWork } = await pageWith(t, SETTINGS);
-    assert.deepEqual(atWork(), [BOTH]);
-    // Where the saturation's and the reverb's own gains go to 0.
-    const [wet, saturation] = [context.gains[2].gain, context.gains[4].gain];
-
-    await set({ ...SETTINGS, saturation: 0 });
-    assert.equal(saturation.value, 0);
-    await harness.letTimePass(BRANCH_KEPT_MS - 2000);
-    assert.deepEqual(atWork(), [BOTH]);
-    await harness.letTimePass(2000);
-    assert.deepEqual(atWork(), [REVERB]);
-
-    await set({ ...SETTINGS, reverb: 0 });
-    assert.deepEqual(atWork(), [BOTH]);
-    assert.equal(wet.value, 0);
-    await harness.letTimePass(BRANCH_KEPT_MS);
+  // Out of the graph, the reverb would start again without its tail.
+  test('keeps the reverb and the saturation for the rest of the song once they were used', async (t) => {
+    const { harness, set, context, atWork } = await pageWith(t, PLAIN);
+    await set({ ...PLAIN, saturation: 50 });
     assert.deepEqual(atWork(), [SATURATION]);
-
-    // Turned up again, it is built again, from the same impulse response.
-    await set(SETTINGS);
-    assert.deepEqual(atWork(), [BOTH]);
-    assert.equal(wet.value, 0.35);
-    assert.equal(context.convolvers[0].builds, 2);
-    assert.equal(context.buffers.length, 1);
-  });
-
-  test('keeps the reverb through a slider dragged to 0 and back', async (t) => {
-    const { harness, set, context, atWork } = await pageWith(t, SETTINGS);
-    for (const reverb of [20, 0, 20, 0, 0, 40, 0]) {
-      await set({ ...SETTINGS, reverb }, true, { advance: 0.016 });
+    for (const [settings, enabled] of [[SETTINGS, true], [PLAIN, true], [SETTINGS, true], [SETTINGS, false], [PLAIN, false], [SETTINGS, true], [PLAIN, true]]) {
+      await set(settings, enabled);
+      await harness.letTimePass(60_000);
       assert.deepEqual(atWork(), [BOTH]);
     }
-    await harness.letTimePass(BRANCH_KEPT_MS - 2000);
-    // Up again just before it would have gone: it stays from then on.
-    await set(SETTINGS);
-    await harness.letTimePass(3 * BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [BOTH]);
-    assert.equal(context.convolvers[0].builds, 1);
-  });
-
-  test('lets the reverb and the saturation go 10 s after the effect is turned off', async (t) => {
-    const { harness, set, context, atWork } = await pageWith(t, SETTINGS);
-    // Off and on again to compare: nothing was let go.
-    await set(SETTINGS, false);
-    await harness.letTimePass(BRANCH_KEPT_MS - 2000);
-    await set(SETTINGS);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [BOTH]);
-    assert.equal(context.convolvers[0].builds, 1);
-
-    await set(SETTINGS, false);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [NEITHER]);
-    await set(SETTINGS);
-    assert.deepEqual(atWork(), [BOTH]);
-
-    // The extension itself turned off. The 10 s count from the player's own
-    // change, 40 ms later.
+    harness.media.dispatchEvent(new harness.window.Event('pause'));
     await harness.turnOff();
-    await harness.letTimePass(40);
-    FakeAudioContext.advance(1);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [NEITHER]);
-  });
-
-  test('never cuts the reverb off before the audio clock has played its fade', async (t) => {
-    const { harness, set, context, atWork } = await pageWith(t, SETTINGS);
-    const wet = context.gains[2].gain;
-
-    // The context was suspended as the fade began, and runs again just
-    // before the wait is over: the fade is still to be played.
-    await set({ ...SETTINGS, reverb: 0 }, true, { advance: 0 });
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.equal(wet.value, 0.35);
+    await harness.letTimePass(60_000);
     assert.deepEqual(atWork(), [BOTH]);
-    FakeAudioContext.advance(1);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.equal(wet.value, 0);
-    assert.deepEqual(atWork(), [SATURATION]);
-
-    // One that stays suspended plays nothing, so there is nothing to wait
-    // for, and no timer is left to wake a sleeping page.
-    await set({ ...SETTINGS, reverb: 0, saturation: 0 }, true, { advance: 0 });
-    context.state = 'suspended';
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [NEITHER]);
+    assert.equal(context.convolvers[0].builds, 1);
   });
 
-  test('lets the reverb of a player taken out of the page go at once, and only that one', async (t) => {
+  test('takes out of the graph what the settings do not use when a song starts', async (t) => {
+    const { harness, set, startSong, context, atWork } = await pageWith(t, SETTINGS);
+    // Used, so it stays, with the tail it has.
+    startSong();
+    assert.deepEqual(atWork(), [BOTH]);
+
+    await set({ ...SETTINGS, reverb: 0 });
+    startSong();
+    startSong();
+    assert.deepEqual(atWork(), [{ ...RESTING, saturation: 1 }]);
+    // Back at its next use, at once and without being built again.
+    await set(SETTINGS);
+    assert.deepEqual(atWork(), [BOTH]);
+
+    await set(SETTINGS, false);
+    startSong();
+    assert.deepEqual(atWork(), [RESTING]);
+    await set(SETTINGS);
+    assert.deepEqual(atWork(), [BOTH]);
+    assert.equal(context.gains[2].gain.value, 0.35);
+
+    // The extension itself turned off.
+    await harness.turnOff();
+    startSong();
+    assert.deepEqual(atWork(), [RESTING]);
+    assert.equal(context.convolvers[0].builds, 1);
+  });
+
+  test("frees the reverb of a player taken out of the page, and only that one's", async (t) => {
     const { harness, context, atWork } = await pageWith(t, SETTINGS);
     const second = harness.window.document.createElement('audio');
     Object.defineProperties(second, {
@@ -350,12 +315,7 @@ describe('content script audio processing', () => {
 
     harness.media.remove();
     await waitFor(() => context.sources[0].connections.length === 0);
-    assert.deepEqual(atWork(), [NEITHER, BOTH]);
-
-    // Paused is not gone: a paused player's reverb stays for when it goes on.
-    second.dispatchEvent(new harness.window.Event('pause'));
-    await harness.letTimePass(3 * BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [NEITHER, BOTH]);
+    assert.deepEqual(atWork(), [SATURATION, BOTH]);
 
     harness.window.document.body.appendChild(harness.media);
     await waitFor(() => context.sources[0].connections.length > 0);
@@ -364,100 +324,67 @@ describe('content script audio processing', () => {
     assert.equal(context.buffers.length, 1);
   });
 
-  // Freeing what the reverb holds stops the clock of every audio worklet for
-  // a moment in Chromium.
-  test('frees what an unused reverb holds only while no song plays', async (t) => {
-    const { harness, set, context, atWork } = await pageWith(t, SETTINGS);
-    let paused = false;
-    Object.defineProperty(harness.media, 'paused', { configurable: true, get: () => paused });
-    const pause = () => {
-      paused = true;
-      harness.media.dispatchEvent(new harness.window.Event('pause'));
-    };
-    const RESTING = { ...NEITHER, impulse: true };
-
-    // Out of the graph during the song, and back without being built again.
-    for (const [settings, enabled] of [[PLAIN, true], [SETTINGS, false]]) {
-      await set(settings, enabled);
-      await harness.letTimePass(BRANCH_KEPT_MS);
-      assert.deepEqual(atWork(), [RESTING]);
-      await set(SETTINGS);
-      assert.deepEqual(atWork(), [BOTH]);
-    }
-    assert.equal(context.convolvers[0].builds, 1);
-    // One in use stays when the song is paused.
-    pause();
-    assert.deepEqual(atWork(), [BOTH]);
-    paused = false;
-
-    await set(PLAIN);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    assert.deepEqual(atWork(), [RESTING]);
-    pause();
-    assert.deepEqual(atWork(), [NEITHER]);
-  });
-
   // In Firefox a change scheduled in the task that builds the reverb jumps
   // (countInTask in content-harness.js).
   test('builds the reverb in a task that schedules no change', async (t) => {
-    const { harness, set, context } = await pageWith(t, SETTINGS);
-    await set(PLAIN);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    // Turned up during a song.
-    await set(SETTINGS);
-    await set(SETTINGS, false);
-    await harness.letTimePass(BRANCH_KEPT_MS);
-    // The effect turned on again.
-    await set(SETTINGS);
-    assert.equal(context.convolvers[0].builds, 3);
-    assert.equal(context.changesHeldUp, 0);
+    for (const enabled of [true, false]) {
+      const { set, context } = await pageWith(t, PLAIN);
+      await set(PLAIN, enabled);
+      await set(SETTINGS);
+      assert.equal(context.convolvers[0].builds, 1);
+      assert.equal(context.changesHeldUp, 0);
+    }
   });
 
-  test('is only without its reverb while the page is slow to build it, and calls it off when it is no longer wanted', async (t) => {
-    const { harness, set, context, atWork } = await pageWith(t, PLAIN);
-    const wet = context.gains[2].gain;
-    // Straight to the engine, with no time passing after it.
-    const send = (settings, enabled = true) => harness.window.dispatchEvent(
-      new harness.window.MessageEvent('message', {
-        source: harness.window,
-        data: { channel: 'SLOWED_REVERB_YOUTUBE', type: 'APPLY', settings, enabled }
-      })
-    );
-
+  test('is only without its reverb until the page has built it, however late, and builds it once', async (t) => {
+    const { harness, send, context, atWork } = await pageWith(t, PLAIN);
+    send(SETTINGS);
     // All but the reverb itself is on its way at once.
-    send(SETTINGS);
     assert.deepEqual(atWork(), [SATURATION]);
-    assert.equal(wet.valueAt(context.currentTime + 1), 0.35);
-    // Changes and the effect turned off before it was built.
-    send(SETTINGS);
-    send({ ...SETTINGS, reverb: 0 });
-    await harness.letTimePass(100);
-    assert.equal(context.convolvers[0].builds, 0);
-    send(SETTINGS);
+    assert.equal(context.gains[2].gain.valueAt(context.currentTime + 1), 0.35);
+    // Turned off and on, and up and down, before it is built.
     send(SETTINGS, false);
-    await harness.letTimePass(100);
-    assert.equal(context.convolvers[0].builds, 0);
-
-    // Wanted by several changes in a row, it is built once.
-    for (const reverb of [10, 20, 30, 40]) send({ ...SETTINGS, reverb });
-    await harness.letTimePass(100);
+    send(SETTINGS);
+    for (const reverb of [0, 10, 0, 40]) send({ ...SETTINGS, reverb });
+    await harness.letTimePass(1000);
     assert.deepEqual(atWork(), [BOTH]);
     assert.equal(context.convolvers[0].builds, 1);
+  });
 
-    // One that couldn't be built is tried again at the next change.
-    await set({ ...SETTINGS, reverb: 0 });
-    await harness.letTimePass(BRANCH_KEPT_MS);
+  // The song itself is not to notice.
+  test('plays on without reverb when it cannot be built, and tries again at the next change', async (t) => {
+    const { harness, send, startSong, context, atWork } = await pageWith(t, PLAIN);
     const errors = [];
     harness.window.addEventListener('error', (event) => {
       event.preventDefault();
       errors.push(event.message);
     });
-    context.sampleRate = 24;
-    send(SETTINGS);
-    await waitFor(() => errors.length > 0);
-    assert.match(errors[0], /NotSupportedError/);
-    context.sampleRate = FakeAudioContext.sampleRate;
-    await set(SETTINGS);
+    const [convolver] = context.convolvers;
+    const equalized = context.filters.find(({ id }) => id === inputsOf(context, context.gains[1])[0]);
+    const { connect } = equalized;
+    const fails = () => {
+      throw new Error('it failed');
+    };
+    const failures = [
+      // Making the impulse response, giving it to the reverb, connecting it.
+      [() => { context.createBuffer = fails; }, () => { delete context.createBuffer; }],
+      [() => Object.defineProperty(convolver, 'buffer', { configurable: true, get: () => null, set: fails }), () => { delete convolver.buffer; }],
+      [() => { equalized.connect = fails; }, () => { equalized.connect = connect; }]
+    ];
+    const outputs = outputGains(context).map(({ gain }) => gain);
+    send({ ...PLAIN, saturation: 50 });
+    for (const [index, [fail, mend]] of failures.entries()) {
+      fail();
+      send(SETTINGS);
+      await waitFor(() => errors.length === index + 1);
+      FakeAudioContext.advance(1);
+      assert.equal(branchesAtWork(context)[0].reverb, 0);
+      assert.deepEqual(outputs.map(({ value }) => value), [0, 1]);
+      mend();
+    }
+    startSong();
+    await harness.letTimePass(0);
+    assert.equal(errors.length, failures.length);
     assert.deepEqual(atWork(), [BOTH]);
   });
 

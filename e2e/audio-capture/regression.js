@@ -80,17 +80,12 @@ const SETTLE_MS = 400;
 const HOLD_MS = 600;
 // How long the engines' reverb rings (REVERB_DURATION in youtube-main.js
 // and spotify-main.js). Its convolver comes before the pan and keeps
-// hearing the song for 10 seconds after the effect is turned off, longer
-// than these checks leave it off, so for 2 seconds after a change of
-// pitch, or after the effect turns back on, its tail still carries the
-// tones played before: the sound of any reverb, not a tone the effect
-// should have lost. A tone the stretch after such a change shouldn't have
-// is checked once the tail is over (ringingTones).
+// hearing the song while the effect is off, so for 2 seconds after a
+// change of pitch, or after the effect turns back on, its tail still
+// carries the tones played before: the sound of any reverb, not a tone
+// the effect should have lost. A tone the stretch after such a change
+// shouldn't have is checked once the tail is over (ringingTones).
 const REVERB_TAIL_MS = 2000;
-// How long the engines keep the reverb in the graph after its last use
-// (BRANCH_KEPT_MS, the same in both). Read from the engine, so that the check
-// of the reverb coming back always waits until it is out.
-const REVERB_KEPT_MS = Number(/const BRANCH_KEPT_MS = (\d+);/.exec(fs.readFileSync(path.join(__dirname, '..', '..', 'extension', 'youtube-main.js'), 'utf8'))[1]);
 const EXCERPT_BEFORE_MS = 50;
 const EXCERPT_AFTER_MS = 400;
 
@@ -813,15 +808,12 @@ function defineRegression(browser) {
       return problems;
     }
 
-    // The reverb coming into use while the song plays: turned up from 0 for
-    // the first time, when the engine builds it, and the effect turned back
-    // on after it was off for so long that the engine took the reverb out of
-    // the graph. Each time it is put into the graph, which must not click, and
-    // it has to be there: when the song stops, it rings on. The song isn't
-    // paused while the effect is off, because the engine then frees what the
-    // reverb holds, and the recorder can't be sure of a recording across that
-    // (emptyReverb in the engines, MAX_STALE_RUN in recorder-worklet.js).
-    async function reverbInUseCheck(site, name, { keptMs = REVERB_KEPT_MS } = {}) {
+    // The reverb coming into use while the song plays: for the first time,
+    // when the engine builds it, and again after a song that started without
+    // it, when the engine had taken it out of the graph. Each time it is put
+    // into the graph, which must not click, and it has to be there: when the
+    // song stops, it rings on.
+    async function reverbInUseCheck(site, name) {
       const page = await openSite(site);
       const span = await beginSpan(page, name);
       const reverb = { ...EFFECT, reverb: 60 };
@@ -832,16 +824,23 @@ function defineRegression(browser) {
         await hold(span, `after the song ${when}`, { channels: [{ minRms: 0.005 }, { maxRms: 0.001 }] }, { settleMs: 50, holdMs: 400 });
       };
       await hold(span, 'without reverb', effectExpect(EFFECT), { settleMs: 0 });
-      await act(span, 'reverb 60', NOTHING, () => applyThroughExtension(page, reverb, true));
+      await act(span, 'turn off', settingsChange(target, EFFECT, off), () => applyThroughExtension(page, EFFECT, false));
+      await hold(span, 'off', dryExpect());
+      await act(span, 'turn on with reverb', settingsChange(target, off, reverb), () => applyThroughExtension(page, reverb, true));
       await hold(span, 'with reverb', effectExpect(reverb), { settleMs: 1000 });
-      await ringsOn('with reverb turned up');
+      await ringsOn('with reverb');
       await act(span, 'play again', started, () => pageActions.play(page));
       await hold(span, 'playing again', effectExpect(reverb), { settleMs: 1000 });
-      await act(span, 'turn off', settingsChange(target, reverb, off), () => applyThroughExtension(page, reverb, false));
-      await hold(span, 'off until the reverb is gone', dryExpect(), { settleMs: keptMs + 1000 });
-      await act(span, 'turn on', settingsChange(target, off, reverb), () => applyThroughExtension(page, reverb, true));
+      await act(span, 'turn off again', settingsChange(target, reverb, off), () => applyThroughExtension(page, reverb, false));
+      await hold(span, 'off again', dryExpect());
+      await act(span, 'stop and play while off', started, async () => {
+        await pageActions.pause(page);
+        return pageActions.play(page);
+      });
+      await hold(span, 'playing while off', dryExpect(), { settleMs: 1000 });
+      await act(span, 'turn on again', settingsChange(target, off, reverb), () => applyThroughExtension(page, reverb, true));
       await hold(span, 'on again', effectExpect(reverb), { settleMs: 1000 });
-      await ringsOn('with the effect on again');
+      await ringsOn('with reverb again');
       const problems = await finishSpan(span);
       await closePage(page);
       return problems;
@@ -1284,7 +1283,7 @@ function defineRegression(browser) {
     // engine it was put back into, each on its own (controlVerdict in
     // history.js).
     const runCheck = {
-      'the reverb coming into use': (id, site, copy, { keptMs }) => reverbInUseCheck(site, `${id}-${site}`, { keptMs }),
+      'the reverb coming into use': (id, site) => reverbInUseCheck(site, `${id}-${site}`),
       transitions: (id, site, copy, { changes }) => transitionsCheck(site, `${id}-${site}`, { only: changes }),
       "Spotify's speed resets": (id) => spotifyResetsCheck(`${id}-spotify`),
       'a speed request during a waiting change': (id) => spotifyResetsCheck(`${id}-spotify`),

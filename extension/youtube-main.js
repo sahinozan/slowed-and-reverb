@@ -108,9 +108,6 @@
   // Firefox also goes silent for about 165 ms, then clicks, when a player is
   // first routed into the graph.
   const CAPTURE_SILENCE_SECONDS = FIREFOX ? 0.25 : 0;
-  // How long the reverb and the saturation stay in the graph after their last
-  // use (useBranches).
-  const BRANCH_KEPT_MS = 10000;
 
   const HAVE_METADATA = 1;
   const MEDIA_SETTLE_MS = 100;
@@ -431,74 +428,54 @@
   }
 
   // Reverb and saturation are most of the work of the whole graph, and a
-  // browser does it also when the gain after them is 0. So the equalizer
-  // leads to them only while the settings in `wanted` use them. The reverb
-  // also holds about 20 MB, from its first use until the song is paused
-  // without it (emptyReverb). (The echo costs next to nothing and always
-  // listens.)
-  //
-  // One that was out of the graph starts empty: the reverb's tail builds up
-  // over its first moments, as at the start of a song. So both stay for a
-  // while after their last use. A slider moved to 0 and back, or the effect
-  // turned off and on to compare, then sounds as if they had never left, and
-  // the reverb, which takes the page a few milliseconds to build, isn't
-  // built over and over.
-  function useBranches(pipeline, wanted) {
-    window.clearTimeout(pipeline.branchTimer);
-    const unused = [];
-    for (const [setting, branch] of Object.entries(pipeline.branches)) {
-      if (wanted[setting] > 0) startBranch(branch);
-      else if (branch.fed) unused.push(branch);
-      else stopBranch(branch);
+  // browser does it also while the gain after them is 0. So the equalizer
+  // leads to each only from the moment a setting uses it. For the rest of the
+  // song it stays, so a slider moved to 0 and back, or the effect turned off
+  // and on, sounds as if both were always there. (The echo costs next to
+  // nothing and always is.)
+  function feedUsedEffects(pipeline, used) {
+    if (used.saturation > 0) feed(pipeline, pipeline.saturator);
+    if (used.reverb > 0) {
+      if (pipeline.convolver.buffer) feed(pipeline, pipeline.convolver);
+      else buildReverb(pipeline);
     }
-    if (unused.length === 0) return;
-
-    // By then their gain, or the whole effect's, has long reached 0. Asked of
-    // the audio clock, because a context that was suspended meanwhile has yet
-    // to play that fade. One that is suspended still plays nothing to cut off.
-    const silentFrom = audioContext.currentTime + 1;
-    const letGo = () => {
-      if (audioContext.state === 'running' && audioContext.currentTime < silentFrom) {
-        pipeline.branchTimer = window.setTimeout(letGo, BRANCH_KEPT_MS);
-      } else {
-        unused.forEach(stopBranch);
-      }
-    };
-    pipeline.branchTimer = window.setTimeout(letGo, BRANCH_KEPT_MS);
   }
 
-  // The reverb is built in a task of its own, after the one that schedules the
-  // change it is for. Building it can hold up the page for longer than changes
-  // are scheduled ahead, and in Firefox the page's audio clock stands still
-  // until the task is over, and only then do the changes reach the sound: in
-  // the same task they would come too late, and jump. A hidden page's timers
-  // can run a second or more late. Then the reverb comes in that much later,
-  // and nothing else does.
-  function startBranch(branch) {
-    if (branch.fed || branch.startTimer) return;
-    const start = () => {
-      branch.startTimer = null;
-      branch.start();
-      branch.fed = true;
-    };
-    if (branch.slowToStart) branch.startTimer = window.setTimeout(start, 0);
-    else start();
+  // As a song starts, silence is all that goes into the graph, so whatever
+  // the settings don't use can leave it without being cut off.
+  function restUnusedEffects(pipeline, used) {
+    if (!(used.saturation > 0)) rest(pipeline, pipeline.saturator);
+    if (!(used.reverb > 0)) rest(pipeline, pipeline.convolver);
   }
 
-  // Also calls off a start that is still to come.
-  function stopBranch(branch) {
-    window.clearTimeout(branch.startTimer);
-    branch.startTimer = null;
-    if (!branch.fed) return;
-    branch.fed = false;
-    branch.stop();
+  function feed(pipeline, node) {
+    if (pipeline.fed.has(node)) return;
+    pipeline.equalized.connect(node);
+    pipeline.fed.add(node);
+  }
+
+  function rest(pipeline, node) {
+    if (pipeline.fed.delete(node)) pipeline.equalized.disconnect(node);
+  }
+
+  // In a task of its own, after the one that schedules the change it is for.
+  // This can hold up the page for longer than changes are scheduled ahead, and
+  // in Firefox the page's audio clock stands still until the task is over, so
+  // in the same task they would come too late, and jump. Should it fail, the
+  // song plays on without reverb, and the next change tries again.
+  function buildReverb(pipeline) {
+    pipeline.reverbTimer ??= window.setTimeout(() => {
+      pipeline.reverbTimer = null;
+      impulseResponse ??= createImpulseResponse(audioContext, REVERB_DURATION, REVERB_DECAY);
+      pipeline.convolver.buffer = impulseResponse;
+      feed(pipeline, pipeline.convolver);
+    }, 0);
   }
 
   // Crossfades between the unchanged path and the effect. While the output
   // has to stay silent (a player change on its way, or a player just routed
   // in), both fade out, and the crossfade happens when the silence ends.
   function setPipelineEnabled(pipeline, enabled) {
-    if (!enabled) useBranches(pipeline, NEUTRAL_SETTINGS);
     const now = audioContext.currentTime;
     const silentUntil = pipeline.pendingPlayback ? Infinity : pipeline.quietUntil;
     const outputs = [
@@ -636,9 +613,10 @@
     pipeline.bypass.disconnect();
     pipeline.processed.disconnect();
     media.removeEventListener('play', pipeline.playListener);
-    // Nothing is heard of this player now, so its reverb needn't wait.
-    window.clearTimeout(pipeline.branchTimer);
-    Object.values(pipeline.branches).forEach(stopBranch);
+    // Browsers can keep a player long after the page let go of it, and its
+    // reverb holds about 20 MB. If the player comes back, it is built again.
+    rest(pipeline, pipeline.convolver);
+    pipeline.convolver.buffer = null;
     pipeline.connected = false;
     activePipelines.delete(media);
   }
@@ -704,16 +682,8 @@
       eqLow.connect(eqMid);
       eqMid.connect(eqHigh);
 
-      // Frees the 20 MB the reverb holds, but never while the song plays.
-      // Chromium holds on to the graph for the milliseconds this takes, more
-      // on a slow computer. The sound goes on, but every audio worklet is told
-      // one and the same time for all it renders meanwhile.
-      const emptyReverb = () => {
-        convolver.buffer = null;
-      };
-
-      // What the song itself and every effect are made from, also when an effect
-      // is put into the graph later (branches, below).
+      // What the song itself and every effect are made from. It leads to the
+      // reverb and the saturation once they are used (feedUsedEffects).
       const equalized = eqHigh;
 
       equalized.connect(dry).connect(mixed);
@@ -744,30 +714,12 @@
         pan,
         bypass,
         processed,
-        // Out of the graph until they are first used (useBranches).
-        branches: {
-          reverb: {
-            fed: false,
-            slowToStart: true,
-            startTimer: null,
-            start() {
-              media.removeEventListener('pause', emptyReverb);
-              convolver.buffer ??= impulseResponse ??= createImpulseResponse(context, REVERB_DURATION, REVERB_DECAY);
-              equalized.connect(convolver);
-            },
-            stop() {
-              equalized.disconnect(convolver);
-              if (media.paused) emptyReverb();
-              else media.addEventListener('pause', emptyReverb, { once: true });
-            }
-          },
-          saturation: {
-            fed: false,
-            start: () => equalized.connect(saturator),
-            stop: () => equalized.disconnect(saturator)
-          }
-        },
-        branchTimer: null,
+        equalized,
+        convolver,
+        saturator,
+        // Which of the two the equalizer leads to.
+        fed: new Set(),
+        reverbTimer: null,
         // Silent until then: the player's click from a change, or Firefox's
         // gap when a player is first routed in, has passed by this time.
         quietUntil: context.currentTime + CAPTURE_SILENCE_SECONDS,
@@ -777,6 +729,7 @@
       };
       pipeline.playListener = () => {
         resumeAudioContext();
+        restUnusedEffects(pipeline, bridgeConnected && effectEnabled ? currentSettings : NEUTRAL_SETTINGS);
         applySettings(media);
       };
       pipelines.set(media, pipeline);
@@ -849,7 +802,7 @@
     // Room under the limiter for what the equalizer turns up.
     smoothTo(pipeline.mixed.gain, limiterHeadroom(settings));
 
-    useBranches(pipeline, settings);
+    feedUsedEffects(pipeline, settings);
     const reverbMix = settings.reverb / 100;
     smoothTo(pipeline.wet.gain, reverbMix * REVERB_WET_SCALE);
     smoothTo(pipeline.dry.gain, 1 - reverbMix * REVERB_DRY_DUCK);
