@@ -16,6 +16,7 @@ const ICONS = {
   off: { 16: 'assets/icon16-off.png', 48: 'assets/icon48-off.png', 128: 'assets/icon128-off.png' }
 };
 
+const RESTORABLE_URL = /^https?:\/\//i;
 const TAB_STATE_PREFIX = 'tabState:';
 const tabApplyQueues = new Map();
 // How many shortcuts have changed each tab since this script started. An
@@ -152,10 +153,11 @@ function tabStateKey(tabId) {
 async function rememberTabState(tabId, url, enabled, settings) {
   const origin = getOrigin(url);
   if (!origin) return;
-  updateRememberedTabs((tabs) => tabs.set(tabId, Boolean(enabled)));
-  await api.storage.session.set({
+  // Before the state is stored, so that no reload is missed.
+  listenToTabs();
+  await changeTabStates(api.storage.session.set({
     [tabStateKey(tabId)]: { origin, enabled: Boolean(enabled), settings: normalizeSettings(settings) }
-  });
+  }));
 }
 
 async function recallTabState(tabId, url) {
@@ -170,25 +172,7 @@ async function recallTabState(tabId, url) {
 }
 
 async function forgetTabState(tabId) {
-  updateRememberedTabs((tabs) => tabs.delete(tabId));
-  await api.storage.session.remove(tabStateKey(tabId));
-}
-
-// The remembered tabs, each with whether its effect is on: what was stored
-// when this script started, and every change made since. They decide which
-// tab events are listened to (listenToTabs).
-const rememberedTabs = api.storage.session.get(null).then((stored) => new Map(
-  Object.entries(stored)
-    .filter(([key]) => key.startsWith(TAB_STATE_PREFIX))
-    .map(([key, entry]) => [Number(key.slice(TAB_STATE_PREFIX.length)), Boolean(entry?.enabled)])
-));
-
-// If the stored tabs can't be read, every listener stays.
-function updateRememberedTabs(change) {
-  rememberedTabs.then((tabs) => {
-    change(tabs);
-    listenToTabs(tabs);
-  }).catch(() => {});
+  await changeTabStates(api.storage.session.remove(tabStateKey(tabId)));
 }
 
 // The tab's last shortcut in this run of the script, or null when there
@@ -215,27 +199,6 @@ async function setTabIcon(tabId, enabled) {
   try {
     await api.action.setIcon({ tabId, path: enabled ? ICONS.on : ICONS.off });
   } catch {}
-}
-
-// Whether the icon says "on": the effect is on and not waiting for a song.
-function effectWorks(state) {
-  return Boolean(state?.enabled && (state.processingActive ?? true));
-}
-
-// What the extension's script in the tab's page says, or null when no page
-// with it is there.
-function askPage(tabId) {
-  return api.tabs.sendMessage(tabId, { type: 'GET_STATE' }).catch(() => null);
-}
-
-// Gives a tab the icon for "on". The browser takes a tab's icon away when the
-// tab goes to another page, but this one can still be on its way then, above
-// all in Chromium, which loads its files first, and it would stay on the next
-// page. So the page is asked once the icon is there, and the icon is taken
-// back when no page with the effect answers.
-async function showEffectOn(tabId) {
-  await setTabIcon(tabId, true);
-  if (!effectWorks(await askPage(tabId))) await setTabIcon(tabId, false);
 }
 
 async function ensureContentScript(tabId) {
@@ -411,8 +374,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     ) return;
     const youtubeOrigin = getYouTubePermissionOrigin(contentUrl);
     if (youtubeOrigin) youtubeTabs.set(senderTabId, youtubeOrigin);
-    if (effectWorks(message)) showEffectOn(senderTabId);
-    else setTabIcon(senderTabId, false);
+    const iconEnabled = Boolean(message.enabled && (message.processingActive ?? true));
+    setTabIcon(senderTabId, iconEnabled);
     rememberTabState(
       senderTabId,
       contentUrl,
@@ -573,76 +536,85 @@ function handleTabRemoved(tabId) {
   forgetTabState(tabId).catch(() => {});
 }
 
-// Chromium gives a tab a new number when it unloads the page to save memory,
-// and the old number never closes.
-function handleTabReplaced(addedTabId, removedTabId) {
-  handleTabRemoved(removedTabId);
+async function handleTabActivated({ tabId }) {
+  let tabUrl = null;
+  try {
+    tabUrl = (await api.tabs.get(tabId)).url;
+  } catch {}
+  const remembered = tabUrl ? await recallTabState(tabId, tabUrl) : null;
+  if (!remembered?.enabled) {
+    await setTabIcon(tabId, false);
+    return;
+  }
+  const state = await getTabState(tabId);
+  await setTabIcon(tabId, Boolean(state?.enabled));
 }
 
-// Restores the effect in the page a tab has gone to. It does so as soon as the
-// tab is there, since a page goes on loading for as long as one picture is
-// missing, and looks again once the page has loaded, for a page that couldn't
-// take the scripts before.
-//
-// Both browsers put a tab's icon back to the manifest's, which is the one for
-// "off", when it goes to a new page, and keep it otherwise, also while another
-// tab is in front. So only the icon for "on" is set here. While the effect
-// waits for a song the icon stays off, and the page says when there is one
-// (CONTENT_STATE_CHANGED).
 async function handleTabUpdated(tabId, changeInfo, tab) {
   if (changeInfo.status === 'loading') {
     const trackedOrigin = youtubeTabs.get(tabId);
     if (trackedOrigin && trackedOrigin !== getYouTubePermissionOrigin(tab.url)) {
       youtubeTabs.delete(tabId);
     }
-    // Firefox says "loading" twice, first without an address, when the tab
-    // still shows the page it is about to leave.
-    if (filtersTabUpdates && !changeInfo.url) return;
-  } else if (changeInfo.status !== 'complete') {
+    setTabIcon(tabId, false);
     return;
   }
 
-  if (!(await rememberedTabs).get(tabId)) return;
+  if (changeInfo.status !== 'complete' || !RESTORABLE_URL.test(tab.url ?? '')) return;
+
   const remembered = await recallTabState(tabId, tab.url);
-  if (!remembered?.enabled) return;
+  if (!remembered?.enabled) {
+    await setTabIcon(tabId, false);
+    return;
+  }
 
-  // Without the scripts in the page nothing answers. Injection asks this
-  // worker for remembered state and restores it inside the page.
-  const state = (await askPage(tabId)) ?? (await getTabState(tabId));
-  if (effectWorks(state)) await showEffectOn(tabId);
+  // Injection asks this worker for remembered state and restores it inside the page.
+  const state = await getTabState(tabId);
+  await setTabIcon(tabId, Boolean(state?.enabled));
 }
 
-// The browser starts this script for each event it listens to, in any tab of
-// any site, so it listens to no more than the remembered tabs need.
-//
-// Both listeners are added here, whatever is remembered: an event that starts
-// the script is handed only to the listeners that are there by the end of its
-// first run. Firefox takes a filter, and then starts the script only for
-// pages of the supported sites that the extension may read. Chromium has no
-// filter for this event and throws, but there a listener that is removed no
-// longer starts the script. In Firefox it still would (Mozilla bug 1899767).
-let filtersTabUpdates = true;
-api.tabs.onRemoved.addListener(handleTabRemoved);
-try {
-  api.tabs.onUpdated.addListener(handleTabUpdated, {
-    urls: [...Object.values(YOUTUBE_PERMISSION_ORIGINS), SPOTIFY_ORIGIN],
-    properties: ['status', 'url']
-  });
-} catch {
-  filtersTabUpdates = false;
+// Chromium starts this script for every tab event it listens to, in any tab
+// of any site, and the events matter only to a tab with the effect on. So the
+// script stops listening while the stored tab states say that no tab has it.
+// Until it has seen that, and when anything goes wrong, it listens to all.
+function listenToTabs() {
+  api.tabs.onRemoved.addListener(handleTabRemoved);
+  api.tabs.onActivated.addListener(handleTabActivated);
   api.tabs.onUpdated.addListener(handleTabUpdated);
-  api.tabs.onReplaced.addListener(handleTabReplaced);
 }
 
-// Removes the listeners nothing needs, and adds them again once something
-// does: a closed tab matters while any tab is remembered, and a page load
-// while one is remembered with the effect on.
-function listenToTabs(tabs) {
-  if (filtersTabUpdates) return;
-  const listen = (event, listener, needed) =>
-    needed ? event.addListener(listener) : event.removeListener(listener);
-  listen(api.tabs.onRemoved, handleTabRemoved, tabs.size > 0);
-  listen(api.tabs.onReplaced, handleTabReplaced, tabs.size > 0);
-  listen(api.tabs.onUpdated, handleTabUpdated, [...tabs.values()].includes(true));
+let tabStateChanges = 0;
+
+async function changeTabStates(change) {
+  tabStateChanges++;
+  await change;
+  listenAsNeeded().catch(() => {});
 }
-updateRememberedTabs(() => {});
+
+async function listenAsNeeded() {
+  // Firefox has no service worker, and starts the script only for listeners
+  // that were there when it started. One added again later could be missed.
+  if (typeof ServiceWorkerGlobalScope === 'undefined') return;
+
+  const changes = tabStateChanges;
+  const stored = await api.storage.session.get(null);
+  // What was read may be older than a change that has come since.
+  if (tabStateChanges !== changes) return;
+
+  const states = Object.entries(stored).filter(([key]) => key.startsWith(TAB_STATE_PREFIX));
+  if (states.some(([, { enabled }]) => enabled)) {
+    listenToTabs();
+    return;
+  }
+  api.tabs.onUpdated.removeListener(handleTabUpdated);
+  // A tab that had the effect is still to be forgotten when it closes, and to
+  // get the right icon when it is shown, if the one for "on" came late.
+  if (states.length > 0) return;
+  api.tabs.onActivated.removeListener(handleTabActivated);
+  api.tabs.onRemoved.removeListener(handleTabRemoved);
+}
+
+// The event that starts the script is handed only to listeners that are there
+// by the end of its first run, so they are all added first.
+listenToTabs();
+listenAsNeeded().catch(() => {});

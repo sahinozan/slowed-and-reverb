@@ -462,19 +462,17 @@ for (const [update, rollback] of [
   });
 }
 
-// The browser starts the extension's script for every tab event it listens to,
-// on any site, so it listens only for tabs whose settings it remembers. This
-// reads what the real browser says it listens to: the script itself never
-// stops here, as Playwright is attached to it. The toolbar icon can't be read,
-// so a badge stands in for it, which Chromium clears together with the icon.
-test('listens to the tabs only for one that has the effect, and restores it after a reload', async ({
+// Chromium starts the extension's script for every tab event it listens to, on
+// any site. This reads what the browser says the script listens to: the script
+// itself never stops here, as Playwright is attached to it.
+test('listens to the tabs only while one has the effect, and restores it after a reload', async ({
   extension
 }) => {
   const { context, serviceWorker } = extension;
   const url = `${extension.fixtureUrl}?followed`;
   const listensTo = () =>
     serviceWorker.evaluate(() =>
-      ['onUpdated', 'onRemoved', 'onReplaced', 'onActivated'].filter((name) => chrome.tabs[name].hasListeners())
+      ['onUpdated', 'onActivated', 'onRemoved'].filter((name) => chrome.tabs[name].hasListeners())
     );
   const page = await context.newPage();
   // The tabs of the tests before this one, some with the effect on.
@@ -482,38 +480,17 @@ test('listens to the tabs only for one that has the effect, and restores it afte
   await expect.poll(listensTo).toEqual([]);
 
   await page.goto(url);
-  const tab = await fixtureTab(serviceWorker, url);
-  const badge = () => serviceWorker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), tab.id);
-  await serviceWorker.evaluate((tabId) => chrome.action.setBadgeText({ tabId, text: 'on' }), tab.id);
-  const other = await context.newPage();
-  await page.bringToFront();
-  await page.evaluate(() => history.pushState({}, '', '?followed&song=2'));
-  expect(await badge()).toBe('on');
-  await page.goto(url);
-  expect(await badge()).toBe('');
-  await other.close();
-
-  const popup = await openPopupPage(extension, tab.id);
+  const popup = await openPopupPage(extension, (await fixtureTab(serviceWorker, url)).id);
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
-  await expect.poll(listensTo).toEqual(['onUpdated', 'onRemoved', 'onReplaced']);
+  expect(await listensTo()).toEqual(['onUpdated', 'onActivated', 'onRemoved']);
   await page.reload();
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
-
-  // One picture that never arrives, and the page never finishes loading.
-  await page.route('**/never.png', () => {});
-  await page.addInitScript(() => {
-    new Image().src = '/never.png';
-  });
-  await page.reload({ waitUntil: 'commit' });
-  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
-  expect(await page.evaluate(() => document.readyState)).toBe('interactive');
 
   await popup.reload();
   await expect(popup.getByLabel('Toggle audio effects')).toBeChecked();
   await popup.locator('.header-power .switch-slider').click();
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 1);
-  await expect.poll(listensTo).toEqual(['onRemoved', 'onReplaced']);
-
+  await expect.poll(listensTo).toEqual(['onActivated', 'onRemoved']);
   await page.close();
   await expect.poll(listensTo).toEqual([]);
   expect(await serviceWorker.evaluate(() => chrome.storage.session.get())).toEqual({});

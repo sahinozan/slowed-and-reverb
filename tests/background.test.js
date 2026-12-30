@@ -29,7 +29,8 @@ function setup(options = {}) {
     activeTab: { id: 7, url: 'https://www.youtube.com/watch?v=one' },
     ...options
   });
-  loadScript('extension/background.js', { chrome: harness.api });
+  options.beforeStart?.(harness);
+  loadScript('extension/background.js', { chrome: harness.api, ...options.globals });
   return harness;
 }
 
@@ -684,7 +685,7 @@ describe('background service worker', () => {
   });
 
   test('tracks content state, answers recall requests, and forgets closed tabs', async () => {
-    const harness = setup({ onTabMessage: () => ({ enabled: true }) });
+    const harness = setup();
     const settings = { ...DEFAULT_SETTINGS, width: 160 };
 
     await dispatchRuntimeMessage(
@@ -832,100 +833,118 @@ describe('background service worker', () => {
     assert.deepEqual({ ...recalled.settings }, settings);
   });
 
-  // The browser runs this script for each tab event it listens to, in any tab
-  // of any site. Both browsers put a tab's icon back to the manifest's, which
-  // is the one for "off", when the tab goes to a new page, so the fake tab
-  // here does that too, and otherwise leaves the icon alone.
-  describe('following the tabs', () => {
+  test('updates the icon across tab loading and activation', async () => {
+    const harness = setup({
+      session: {
+        'tabState:7': { origin: 'https://www.youtube.com', enabled: true, settings: SLOWED }
+      },
+      onTabMessage(_tabId, message) {
+        return message.type === 'GET_STATE' ? { enabled: true, settings: SLOWED } : null;
+      }
+    });
+
+    await harness.events.tabUpdated.emit(
+      7,
+      { status: 'loading' },
+      { url: 'https://www.youtube.com' }
+    );
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16-off\.png$/);
+
+    await harness.events.tabUpdated.emit(
+      7,
+      { status: 'complete' },
+      { url: 'https://www.youtube.com/watch?v=example' }
+    );
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+
+    await harness.events.tabActivated.emit({ tabId: 7 });
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+  });
+
+  test('does not inject on navigation when a tab has no enabled state to restore', async () => {
+    const harness = setup();
+
+    await harness.events.tabUpdated.emit(
+      7,
+      { status: 'complete' },
+      { url: 'https://www.youtube.com/watch?v=example' }
+    );
+    await harness.events.tabActivated.emit({ tabId: 7 });
+
+    assert.equal(harness.calls.executeScript.length, 0);
+    assert.equal(harness.calls.tabMessages.length, 0);
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16-off\.png$/);
+  });
+
+  // Chromium starts this script for each tab event it listens to, in any tab
+  // of any site. It may miss only events that change nothing for the user.
+  describe('listening to the tabs', () => {
+    const ALL = ['loads', 'switches', 'closes'];
     const YOUTUBE = 'https://www.youtube.com/watch?v=example';
-    const remembered = (enabled, origin = 'https://www.youtube.com') => ({
-      origin, enabled, settings: SLOWED
+    const CHROMIUM = { ServiceWorkerGlobalScope: class {} };
+    const stored = (enabled) => ({
+      'tabState:7': { origin: 'https://www.youtube.com', enabled, settings: SLOWED }
     });
     const settle = async () => {
       for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
     };
-    // Which tab events start the script, once it has seen what is stored.
     const listensTo = ({ events }) => Object.entries({
       loads: events.tabUpdated,
-      closes: events.tabRemoved,
-      replacements: events.tabReplaced,
-      switches: events.tabActivated
+      switches: events.tabActivated,
+      closes: events.tabRemoved
     }).filter(([, event]) => event.listeners.length > 0).map(([name]) => name);
-    // The script starts. The page in each tab answers like content.js, which
-    // is only once the scripts are in it, and says it is in this `state`.
-    const begin = ({ state = { enabled: true }, ...options } = {}) => {
+    // A page answers once it has the scripts, and with the effect on.
+    const begin = (options) => {
       const harness = setup({
-        ...options,
+        globals: CHROMIUM,
         onTabMessage(tabId, message) {
           const scripts = harness.calls.executeScript.filter(({ target }) => target.tabId === tabId);
           if (!scripts.some(({ files }) => files.includes('content.js'))) {
             throw new Error('Could not establish connection. Receiving end does not exist.');
           }
-          return message.type === 'GET_STATE' ? { settings: SLOWED, ...state } : { success: true };
-        }
+          return message.type === 'GET_STATE' ? { enabled: true, settings: SLOWED } : { success: true };
+        },
+        ...options
       });
-      return harness;
-    };
-    const start = async (options) => {
-      const harness = begin(options);
-      await settle();
       return harness;
     };
     const apply = (harness, enabled, tabId = 7) => harness.api.runtime.sendMessage({
       type: 'APPLY_TO_TAB', tabId, url: YOUTUBE, settings: SLOWED, enabled
     });
-    // The icon the tab is given while the browser says these things of it, or
-    // null when it is given none. Without access to a page the browser leaves
-    // its address out.
-    const iconAfter = async (harness, tabId, url, changes) => {
-      const since = harness.calls.icons.length;
-      for (const change of changes) await harness.events.tabUpdated.emit(tabId, change, { id: tabId, url });
-      const icon = harness.calls.icons.slice(since).findLast((given) => given.tabId === tabId);
-      if (!icon) return null;
-      return icon.path[16].endsWith('off.png') ? 'off' : 'on';
-    };
-    // The tabs show another page, and the scripts are gone with the last one.
-    const leave = (harness) => {
+    // Whether a reload puts the scripts and the icon back.
+    const reloadRestores = async (harness) => {
       harness.calls.executeScript.length = 0;
+      for (const status of ['loading', 'complete']) {
+        await harness.events.tabUpdated.emit(7, { status }, { id: 7, url: YOUTUBE });
+      }
+      return harness.calls.executeScript.length === 2 &&
+        harness.calls.icons.at(-1).path[16].endsWith('icon16.png');
     };
-    const load = (harness, tabId, url) => {
-      leave(harness);
-      return iconAfter(harness, tabId, url, [{ status: 'loading' }, {}, { status: 'complete' }]);
-    };
-    const report = (harness, state) => dispatchRuntimeMessage(
-      harness.events.runtimeMessage,
-      { type: 'CONTENT_STATE_CHANGED', settings: SLOWED, ...state },
-      { tab: { id: 7, url: YOUTUBE } }
-    );
 
-    test('listens to no tab while none is remembered', async () => {
-      assert.deepEqual(listensTo(await start()), []);
-    });
+    test('lasts from before the effect is stored until it is off in every tab', async () => {
+      const harness = begin();
+      await settle();
+      assert.deepEqual(listensTo(harness), []);
 
-    // The browser hands the event that starts the script only to listeners
-    // that are there by the end of the script's first run.
-    test('has every listener there when the script starts', () => {
-      assert.deepEqual(listensTo(setup()), ['loads', 'closes', 'replacements']);
-    });
-
-    test('listens from the moment the effect goes on until it is off in every tab', async () => {
-      const harness = await start();
-
+      let whenStored;
+      const set = harness.session.set.bind(harness.session);
+      harness.session.set = (values) => {
+        whenStored ??= listensTo(harness);
+        return set(values);
+      };
       await apply(harness, true, 7);
+      assert.deepEqual(whenStored, ALL);
       await apply(harness, true, 8);
-      await settle();
-      assert.deepEqual(listensTo(harness), ['loads', 'closes', 'replacements']);
-
-      await apply(harness, false, 7);
-      await settle();
-      assert.deepEqual(listensTo(harness), ['loads', 'closes', 'replacements']);
-
-      // The tabs' settings are still remembered, and are to be forgotten
-      // when the tabs close.
       await apply(harness, false, 8);
       await settle();
-      assert.deepEqual(listensTo(harness), ['closes', 'replacements']);
+      assert.deepEqual(listensTo(harness), ALL);
+      assert.equal(await reloadRestores(harness), true);
 
+      // Both tabs are remembered until they close. Till then a switch to one
+      // corrects its icon, should the one for "on" have come after "off".
+      await apply(harness, false, 7);
+      await settle();
+      assert.deepEqual(listensTo(harness), ['switches', 'closes']);
       await harness.events.tabRemoved.emit(7);
       await harness.events.tabRemoved.emit(8);
       await settle();
@@ -933,241 +952,106 @@ describe('background service worker', () => {
       assert.deepEqual(listensTo(harness), []);
     });
 
-    test('goes on listening when the tab itself turns the effect on', async () => {
-      const harness = await start();
+    // The browser hands the event that starts the script only to listeners
+    // that are there by the end of the script's first run.
+    test('misses no event that starts the script', async () => {
+      const reloaded = begin({ session: stored(true) });
+      assert.equal(await reloadRestores(reloaded), true);
+      await settle();
+      assert.deepEqual(listensTo(reloaded), ALL);
 
-      await report(harness, { enabled: true });
+      const closed = begin({ session: stored(false) });
+      await closed.events.tabRemoved.emit(7);
       await settle();
-      assert.deepEqual(listensTo(harness), ['loads', 'closes', 'replacements']);
-      await report(harness, { enabled: false });
-      await settle();
-      assert.deepEqual(listensTo(harness), ['closes', 'replacements']);
+      assert.deepEqual(closed.session.data, {});
     });
 
-    // The listener is on its way before the state is stored, so there is no
-    // moment in which a reload finds a state and nobody to restore it.
-    test('listens to a tab by the time its state is stored', async () => {
-      const harness = await start();
-      let listenedTo;
-      const set = harness.session.set.bind(harness.session);
-      harness.session.set = async (values) => {
-        await Promise.resolve();
-        listenedTo = listensTo(harness);
-        return set(values);
+    test('goes by a change that comes while the stored states are being read', async () => {
+      const harness = begin();
+      await settle();
+      const get = harness.session.get.bind(harness.session);
+      let answer;
+      harness.session.get = async (query) => {
+        const states = await get(query);
+        if (query === null && !answer) await new Promise((resolve) => { answer = resolve; });
+        return states;
       };
 
+      await apply(harness, false);
+      await settle();
       await apply(harness, true);
-      assert.deepEqual(listenedTo, ['loads', 'closes', 'replacements']);
+      await settle();
+      answer();
+      await settle();
+      assert.equal(await reloadRestores(harness), true);
     });
 
-    // The script stops and starts again between the change and the reload.
-    test('restores the effect when the reload is what starts the script', async () => {
-      const first = await start();
-      await apply(first, true);
-      await settle();
-
-      const again = begin({ session: first.session.data });
-      assert.equal(await load(again, 7, YOUTUBE), 'on');
-      // Once: the page has the effect by the time it has loaded.
-      assert.equal(again.calls.executeScript.length, 2);
-      await settle();
-      assert.deepEqual(listensTo(again), ['loads', 'closes', 'replacements']);
-    });
-
-    test('forgets a closed tab when the closing is what starts the script', async () => {
-      for (const enabled of [true, false]) {
-        const harness = setup({ session: { 'tabState:7': remembered(enabled) } });
-        await harness.events.tabRemoved.emit(7);
+    // The state may be stored all the same.
+    for (const [name, end] of [
+      ['fails', () => Promise.reject(new Error('storage is gone'))],
+      ['never ends', () => new Promise(() => {})]
+    ]) {
+      test(`goes on when reading the stored states ${name}`, async () => {
+        const harness = begin({
+          session: stored(true),
+          beforeStart({ session }) {
+            const get = session.get.bind(session);
+            session.get = (query) => (query === null ? end() : get(query));
+          }
+        });
         await settle();
-        assert.deepEqual(harness.session.data, {});
-        assert.deepEqual(listensTo(harness), []);
-      }
-    });
-
-    // A change that comes before the stored tabs have been read counts, not
-    // what was stored before it.
-    test('goes by a change that comes while the stored tabs are being read', async () => {
-      const harness = begin({ session: { 'tabState:7': remembered(true) } });
-      await report(harness, { enabled: false });
-      await settle();
-      assert.deepEqual(listensTo(harness), ['closes', 'replacements']);
-    });
-
-    // Chromium gives a tab a new number when it unloads the page to save
-    // memory, and never says that the old number has closed.
-    test('forgets the old number of a tab the browser has unloaded', async () => {
-      const harness = await start({ session: { 'tabState:7': remembered(true) } });
-
-      await harness.events.tabReplaced.emit(70, 7);
-      await settle();
-      assert.deepEqual(harness.session.data, {});
-      assert.deepEqual(listensTo(harness), []);
-    });
-
-    test('stops listening once access to the only remembered site is revoked', async () => {
-      const harness = await start({
-        grantedOrigins: ['https://open.spotify.com/*'],
-        session: { 'tabState:7': remembered(true, 'https://open.spotify.com') }
-      });
-      assert.deepEqual(listensTo(harness), ['loads', 'closes', 'replacements']);
-
-      await harness.api.permissions.remove({ origins: ['https://open.spotify.com/*'] });
-      await settle();
-      assert.deepEqual(listensTo(harness), []);
-    });
-
-    test('keeps every listener when the stored tabs cannot be read', async () => {
-      const harness = createBrowserApi();
-      harness.session.get = async () => {
-        throw new Error('storage is gone');
-      };
-      loadScript('extension/background.js', { chrome: harness.api });
-      await settle();
-      assert.deepEqual(listensTo(harness), ['loads', 'closes', 'replacements']);
-    });
-
-    // One picture that never arrives keeps a page from ever having loaded.
-    test('restores the effect in a page that never finishes loading', async () => {
-      const harness = await start({ session: { 'tabState:7': remembered(true) } });
-
-      assert.equal(await iconAfter(harness, 7, YOUTUBE, [{ status: 'loading' }]), 'on');
-      assert.deepEqual(
-        harness.calls.executeScript.map(({ target, files }) => [target.tabId, files.at(-1)]),
-        [[7, 'youtube-main.js'], [7, 'content.js']]
-      );
-    });
-
-    // The browser says only this of a page it brings back from its cache.
-    test('puts the icon on for a page that is there at once', async () => {
-      const harness = await start({ session: { 'tabState:7': remembered(true) } });
-
-      assert.equal(await iconAfter(harness, 7, YOUTUBE, [{ status: 'complete' }]), 'on');
-    });
-
-    test('leaves the icon off while the effect waits for a song', async () => {
-      const harness = await start({
-        session: { 'tabState:7': remembered(true) },
-        state: { enabled: true, processingActive: false }
+        assert.deepEqual(listensTo(harness), ALL);
+        assert.equal(await reloadRestores(harness), true);
       });
 
-      assert.notEqual(await load(harness, 7, YOUTUBE), 'on');
-    });
-
-    test('leaves the icon off when the page could not have the effect back', async () => {
-      const harness = await start({
-        session: { 'tabState:7': remembered(true) },
-        state: { enabled: false }
-      });
-
-      assert.notEqual(await load(harness, 7, YOUTUBE), 'on');
-    });
-
-    // Chromium loads an icon's files before it sets the icon, so the one for
-    // "on" can land when the tab already shows another page, which has no
-    // scripts to answer with.
-    for (const firefox of [false, true]) {
-      test(`takes back an icon that lands after the tab has left the page${firefox ? ', in Firefox' : ''}`, async () => {
-        const givenIcons = async (act) => {
-          const harness = await start({ firefox, session: { 'tabState:7': remembered(true) } });
-          // The scripts are in the page, and the tab has no icon yet.
-          harness.calls.executeScript.push({ target: { tabId: 7 }, files: ['content.js'] });
-          const { setIcon } = harness.api.action;
-          harness.api.action.setIcon = (details) => {
-            leave(harness);
-            return setIcon(details);
-          };
-          await act(harness);
-          await settle();
-          return harness.calls.icons.map(({ path }) => (path[16].endsWith('off.png') ? 'off' : 'on'));
+      test(`goes on when storing a state ${name}`, async () => {
+        const harness = begin();
+        await settle();
+        const set = harness.session.set.bind(harness.session);
+        harness.session.set = async (values) => {
+          harness.session.set = set;
+          await set(values);
+          return end();
         };
+        apply(harness, true).catch(() => {});
+        await settle();
+        assert.equal(await reloadRestores(harness), true);
 
-        const loaded = (harness) =>
-          harness.events.tabUpdated.emit(7, { status: 'complete' }, { id: 7, url: YOUTUBE });
-        assert.deepEqual(await givenIcons(loaded), ['on', 'off']);
-        const reported = (harness) => report(harness, { enabled: true, processingActive: true });
-        assert.deepEqual(await givenIcons(reported), ['on', 'off']);
+        await apply(harness, false, 8);
+        await settle();
+        assert.equal(await reloadRestores(harness), true);
       });
     }
 
-    // The same tab on another site, a page the extension has no access to, and
-    // a tab whose effect is off: the browser shows the right icon by itself.
-    test('sets no icon and asks the page nothing when there is no effect to restore', async () => {
-      const harness = await start({
-        session: { 'tabState:7': remembered(true), 'tabState:9': remembered(false) }
-      });
-
-      for (const [tabId, url] of [
-        [7, 'https://music.youtube.com/watch?v=example'],
-        [7, undefined],
-        [9, YOUTUBE]
-      ]) {
-        assert.equal(await load(harness, tabId, url), null);
-      }
-      assert.equal(harness.calls.executeScript.length, 0);
-      assert.equal(harness.calls.tabMessages.length, 0);
-    });
-
-    test('does nothing for a tab that is not remembered, whatever it loads', async () => {
-      const harness = await start({ session: { 'tabState:7': remembered(true) } });
-      harness.session.get = () => assert.fail('nothing is to be looked up');
-
-      for (const url of [YOUTUBE, 'https://open.spotify.com/', undefined]) {
-        assert.equal(await load(harness, 8, url), null);
-      }
-      assert.equal(harness.calls.executeScript.length, 0);
-      assert.equal(harness.calls.tabMessages.length, 0);
-    });
-
-    test('does nothing when only the title of a page changes', async () => {
-      const harness = await start({ session: { 'tabState:7': remembered(true) } });
-
-      assert.equal(await iconAfter(harness, 7, YOUTUBE, [{ title: 'Another song' }]), null);
-      assert.equal(harness.calls.executeScript.length, 0);
-    });
-
-    test('does nothing for a tab that is not remembered, whatever it loads', async () => {
-      const harness = await start({ session: { 'tabState:7': remembered(true) } });
-      harness.session.get = () => assert.fail('nothing is to be looked up');
-
-      for (const url of [YOUTUBE, 'https://open.spotify.com/', undefined]) {
-        assert.equal(await load(harness, 8, url), null);
-      }
-      assert.equal(harness.calls.executeScript.length, 0);
-      assert.equal(harness.calls.tabMessages.length, 0);
-    });
-
-    // Firefox starts the script again for a listener it has removed, so
-    // there the filter does the work and the listeners stay.
-    test('in Firefox, listens only to pages of the supported sites, and goes on doing so', async () => {
-      const harness = await start({ firefox: true });
-      const filter = {
-        urls: [
-          'https://www.youtube.com/*',
-          'https://music.youtube.com/*',
-          'https://open.spotify.com/*'
-        ],
-        properties: ['status', 'url']
-      };
-      assert.deepEqual(listensTo(harness), ['loads', 'closes']);
-      assert.deepEqual(structuredClone(harness.events.tabUpdated.filter), filter);
-
-      await apply(harness, true);
-      assert.equal(await load(harness, 7, YOUTUBE), 'on');
-      await apply(harness, false);
+    test('begins again when a state is stored later than a newer one', async () => {
+      const harness = begin();
       await settle();
-      assert.deepEqual(listensTo(harness), ['loads', 'closes']);
-      assert.deepEqual(structuredClone(harness.events.tabUpdated.filter), filter);
+      const set = harness.session.set.bind(harness.session);
+      let store;
+      harness.session.set = async (values) => {
+        harness.session.set = set;
+        await new Promise((resolve) => { store = resolve; });
+        return set(values);
+      };
+
+      apply(harness, true);
+      await settle();
+      await apply(harness, false, 8);
+      await settle();
+      store();
+      await settle();
+      assert.equal(await reloadRestores(harness), true);
     });
 
-    // Firefox says "loading" once before the tab leaves its page, and then
-    // with an address when it shows the next one.
-    test('in Firefox, puts nothing into the page a tab is leaving', async () => {
-      const harness = await start({ firefox: true, session: { 'tabState:7': remembered(true) } });
-
-      assert.equal(await iconAfter(harness, 7, YOUTUBE, [{ status: 'loading' }]), null);
-      assert.equal(harness.calls.executeScript.length, 0);
-      assert.equal(harness.calls.tabMessages.length, 0);
-      assert.equal(await iconAfter(harness, 7, YOUTUBE, [{ status: 'loading', url: YOUTUBE }]), 'on');
+    // Firefox starts the script only for listeners that were there when it
+    // started, so one that is added again could be missed.
+    test('never ends in Firefox', async () => {
+      const harness = begin({ globals: {} });
+      await apply(harness, true);
+      await apply(harness, false);
+      await harness.events.tabRemoved.emit(7);
+      await settle();
+      assert.deepEqual(listensTo(harness), ALL);
     });
   });
 
