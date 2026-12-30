@@ -450,6 +450,35 @@ else ${body}
     });
   });
 
+  test("a push doesn't repeat the browser tests its pull request ran, unless it changes the caches", (t) => {
+    const repo = repository(t);
+    const push = (before, head) => repo.classify({ EVENT_NAME: 'push', BEFORE_SHA: before, HEAD_SHA: head });
+    repo.write('extension/runtime.js', 'console.log("changed");\n');
+    const runtime = repo.commit('Runtime');
+    const result = push(repo.base, runtime);
+    assert.equal(result.status, 0, result.log);
+    assert.deepEqual(result.outputs, { policy: 'merged', browser: 'false' });
+    assert.match(result.log, /The pull request ran the browser tests on these files/);
+    // The pull request itself runs them.
+    assert.deepEqual(repo.pullRequest(repo.base, runtime).outputs, { policy: 'base', browser: 'true' });
+
+    // main's caches are named after the lockfile, and this workflow decides
+    // what is in them.
+    let before = runtime;
+    for (const file of ['package-lock.json', '.github/workflows/ci.yml']) {
+      repo.write(file, '{}\n');
+      const head = repo.commit(file);
+      assert.deepEqual(push(before, head).outputs, { policy: 'base', browser: 'true' }, file);
+      before = head;
+    }
+
+    // Without a policy to read, a push still runs everything.
+    const bare = repository(t, { classifier: null });
+    bare.write('extension/runtime.js', 'console.log("changed");\n');
+    const outputs = bare.classify({ EVENT_NAME: 'push', BEFORE_SHA: bare.base, HEAD_SHA: bare.commit('Runtime') }).outputs;
+    assert.deepEqual(outputs, { policy: 'none', browser: 'true' });
+  });
+
   test('manual runs run everything and other events fail', (t) => {
     const repo = repository(t);
     assert.deepEqual(repo.classify({ EVENT_NAME: 'workflow_dispatch', HEAD_SHA: repo.base }).outputs, {
@@ -469,7 +498,8 @@ describe('CI required gate', () => {
     REPOSITORY_RESULT: 'success',
     POLICY: 'base',
     BROWSER_REQUIRED: 'false',
-    BROWSER_RESULT: 'skipped'
+    BROWSER_RESULT: 'skipped',
+    EVENT_NAME: 'pull_request'
   };
   const gate = (t, changes) => runStep(t, 'gate', { env: { ...passing, ...changes } });
 
@@ -483,6 +513,15 @@ describe('CI required gate', () => {
       const result = gate(t, { POLICY, BROWSER_REQUIRED: 'true', BROWSER_RESULT: 'success' });
       assert.equal(result.status, 0, `${POLICY}: ${result.log}`);
     }
+  });
+
+  test("counts on a pull request's browser tests only for a push", (t) => {
+    const merged = { POLICY: 'merged', BROWSER_REQUIRED: 'false', BROWSER_RESULT: 'skipped' };
+    assert.equal(gate(t, { ...merged, EVENT_NAME: 'push' }).status, 0);
+    for (const EVENT_NAME of ['pull_request', 'workflow_dispatch', '']) {
+      assert.notEqual(gate(t, { ...merged, EVENT_NAME }).status, 0, EVENT_NAME);
+    }
+    assert.notEqual(gate(t, { ...merged, EVENT_NAME: 'push', BROWSER_RESULT: 'failure' }).status, 0);
   });
 
   test('fails unless the classification and the repository checks succeeded', (t) => {

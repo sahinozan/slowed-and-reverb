@@ -102,6 +102,17 @@ jobs:
                   browser=true | browser=false) policy=base browser="${decision#browser=}" ;;
                   *) echo "::error::The classifier printed something unexpected: $decision"; exit 1 ;;
                 esac
+                # main takes only pull requests that are up to date with it
+                # and passed this workflow (its branch protection), so a push
+                # brings files the browser tests have just run on. They run
+                # again only for a change to what the browser job's caches
+                # are made from: a pull request can read main's caches but
+                # not another pull request's, so main has to save them.
+                if [[ "$EVENT_NAME" == push && "$browser" == true ]] &&
+                  git diff --quiet "$range" -- package-lock.json .github/workflows/ci.yml; then
+                  echo "::notice::The pull request ran the browser tests on these files, so they don't run again."
+                  policy=merged browser=false
+                fi
               fi
             fi
           fi
@@ -299,7 +310,8 @@ jobs:
     steps:
       # Passes only when the repository checks passed, the classification
       # gave a valid decision, and the browser tests passed or were skipped
-      # because the base commit's policy allowed it.
+      # because the base commit's policy allowed it or, on main, because the
+      # merged pull request ran them.
       - name: Require every applicable check
         id: gate
         shell: bash
@@ -307,6 +319,7 @@ jobs:
           BROWSER_REQUIRED: ${{ needs.classify.outputs.browser }}
           BROWSER_RESULT: ${{ needs.browser-smoke.result }}
           CLASSIFY_RESULT: ${{ needs.classify.result }}
+          EVENT_NAME: ${{ github.event_name }}
           POLICY: ${{ needs.classify.outputs.policy }}
           REPOSITORY_RESULT: ${{ needs.repository-checks.result }}
         run: |
@@ -322,6 +335,7 @@ jobs:
 
           case "$POLICY" in
             base | none | manual) ;;
+            merged) [[ "$EVENT_NAME" == push ]] || fail "Only a push to main can count on its pull request's browser tests." ;;
             *) fail "The classification gave no valid policy ('$POLICY')." ;;
           esac
 
@@ -330,7 +344,7 @@ jobs:
               [[ "$BROWSER_RESULT" == success ]] || fail "The browser smoke tests ended as '$BROWSER_RESULT'."
               ;;
             false)
-              [[ "$POLICY" == base ]] || fail "Only the base commit's policy can skip the browser smoke tests."
+              [[ "$POLICY" == base || "$POLICY" == merged ]] || fail "Only the base commit's policy, or a merged pull request's run, can skip the browser smoke tests."
               [[ "$BROWSER_RESULT" == skipped ]] || fail "The browser smoke tests ended as '$BROWSER_RESULT' but weren't required."
               ;;
             *) fail "The classification gave no valid browser decision ('$BROWSER_REQUIRED')." ;;
