@@ -5,7 +5,8 @@ const fs = require('fs');
 const { afterEach, describe, test } = require('node:test');
 const { JSDOM } = require('jsdom');
 
-const { FakeAudioContext, branchesAtWork } = require('./helpers/content-harness');
+const { FakeAudioContext, branchesAtWork, inputsOf } = require('./helpers/content-harness');
+const { waitFor } = require('./helpers/browser-api');
 const { root } = require('./helpers/load-script');
 
 const SETTINGS = {
@@ -36,6 +37,7 @@ const openWindows = new Set();
 // second passes on the audio clock, unless the test keeps it still, so the
 // fades complete. Since this would wait out a longer delay too, it checks
 // that every change the engine planned, a replanned one too, waited 40 ms.
+// (The task the reverb is built in has no delay and isn't one of them.)
 async function settle(advance = 1) {
   const deadline = Date.now() + 2000;
   do {
@@ -119,7 +121,7 @@ function setup(options = {}) {
       callback(...args);
     }, delay);
     work.timers.add(id);
-    work.delays.push(delay);
+    if (delay !== 0) work.delays.push(delay);
     return id;
   };
   window.clearTimeout = (id) => {
@@ -381,6 +383,7 @@ describe('Spotify main-world audio engine', () => {
     harness.apply(true);
     await settle();
     assert.deepEqual(atWork(), BOTH);
+    assert.equal(context.convolvers[0].builds, 2);
 
     // One that stays suspended plays nothing, so there is nothing to wait for.
     context.state = 'suspended';
@@ -405,12 +408,93 @@ describe('Spotify main-world audio engine', () => {
       const media = harness.window.document.createElement('audio');
       media.dispatchEvent(new harness.window.Event('playing'));
     }
-
     const contexts = FakeAudioContext.instances;
+    await waitFor(() => contexts.every((context) => context.convolvers[0].builds > 0));
+
     assert.deepEqual(contexts.map((context) => context.convolvers[0].buffer.sampleRate), rates);
     assert.deepEqual(contexts.map((context) => atWork(context)), [BOTH, BOTH, BOTH]);
     // Made once for each rate, not for each player.
     assert.deepEqual(contexts.map((context) => context.buffers.length), [1, 0, 1]);
+  });
+
+  // In Firefox a change scheduled in the task that builds the reverb jumps
+  // (countInTask in content-harness.js).
+  test('builds the reverb in a task that schedules no change', async () => {
+    const harness = setup();
+    harness.apply(true);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    // Turned up during a song, then the effect turned off and on again.
+    for (const [enabled, settings] of [[true, { ...SETTINGS, reverb: 0 }], [false, SETTINGS]]) {
+      harness.apply(enabled, settings);
+      await settle();
+      endBranchWait();
+      assert.equal(atWork().impulse, false);
+      harness.apply(true);
+      await settle();
+    }
+    assert.equal(context.convolvers[0].builds, 3);
+    assert.equal(context.changesHeldUp, 0);
+  });
+
+  test('is only without its reverb while the page is slow to build it, and calls it off when it is no longer wanted', async () => {
+    const dry = { ...SETTINGS, reverb: 0, saturation: 0 };
+    const harness = setup();
+    harness.apply(true, dry);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const wet = context.gains[2].gain;
+    const SATURATION = { ...NEITHER, saturation: 1 };
+
+    // All but the reverb itself is on its way at once.
+    harness.apply(true);
+    assert.deepEqual(atWork(), SATURATION);
+    assert.equal(wet.valueAt(context.currentTime + 1), 0.35);
+    // Changes and the effect turned off before it was built.
+    harness.apply(true, dry);
+    await settle();
+    assert.equal(context.convolvers[0].builds, 0);
+    harness.apply(true);
+    harness.apply(false);
+    await settle();
+    assert.equal(context.convolvers[0].builds, 0);
+
+    // One that couldn't be built is tried again at the next change.
+    const errors = [];
+    harness.window.addEventListener('error', (event) => {
+      event.preventDefault();
+      errors.push(event.message);
+    });
+    context.createBuffer = () => {
+      throw new Error('no memory left');
+    };
+    harness.apply(true);
+    await settle();
+    assert.match(errors[0], /no memory left/);
+    assert.equal(context.convolvers[0].builds, 0);
+    delete context.createBuffer;
+    // Wanted by several changes in a row, it is built once.
+    for (const reverb of [20, 30, 40]) harness.apply(true, { ...SETTINGS, reverb });
+    await settle();
+    assert.deepEqual(atWork(), BOTH);
+    assert.equal(context.convolvers[0].builds, 1);
+  });
+
+  // An effect fed from another node than the song would miss whatever is
+  // added to the graph between the two.
+  test('feeds the reverb, the saturation and the echo from the node that feeds the song', async () => {
+    const harness = setup();
+    harness.apply(true);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const song = inputsOf(context, context.gains[1]);
+    assert.equal(song.length, 1);
+    assert.deepEqual(inputsOf(context, context.convolvers[0]), song);
+    assert.deepEqual(inputsOf(context, context.waveShapers[0]), song);
+    assert.ok(inputsOf(context, context.delays[0]).includes(song[0]));
   });
 
   test('carries on from a change still under way without jumping', async () => {

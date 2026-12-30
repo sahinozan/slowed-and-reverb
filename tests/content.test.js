@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
-const { FakeAudioContext, branchesAtWork, createContentHarness } = require('./helpers/content-harness');
+const { FakeAudioContext, branchesAtWork, createContentHarness, inputsOf } = require('./helpers/content-harness');
 const { flushPromises, waitFor } = require('./helpers/browser-api');
 
 const SETTINGS = {
@@ -345,6 +345,7 @@ describe('content script audio processing', () => {
     });
     harness.window.document.body.appendChild(second);
     await waitFor(() => context.sources.length === 2);
+    await harness.letTimePass(0);
     assert.deepEqual(atWork(), [BOTH, BOTH]);
 
     harness.media.remove();
@@ -358,8 +359,84 @@ describe('content script audio processing', () => {
 
     harness.window.document.body.appendChild(harness.media);
     await waitFor(() => context.sources[0].connections.length > 0);
+    await harness.letTimePass(0);
     assert.deepEqual(atWork(), [BOTH, BOTH]);
     assert.equal(context.buffers.length, 1);
+  });
+
+  // In Firefox a change scheduled in the task that builds the reverb jumps
+  // (countInTask in content-harness.js).
+  test('builds the reverb in a task that schedules no change', async (t) => {
+    const { harness, set, context } = await pageWith(t, SETTINGS);
+    await set(PLAIN);
+    await harness.letTimePass(BRANCH_KEPT_MS);
+    // Turned up during a song.
+    await set(SETTINGS);
+    await set(SETTINGS, false);
+    await harness.letTimePass(BRANCH_KEPT_MS);
+    // The effect turned on again.
+    await set(SETTINGS);
+    assert.equal(context.convolvers[0].builds, 3);
+    assert.equal(context.changesHeldUp, 0);
+  });
+
+  test('is only without its reverb while the page is slow to build it, and calls it off when it is no longer wanted', async (t) => {
+    const { harness, set, context, atWork } = await pageWith(t, PLAIN);
+    const wet = context.gains[2].gain;
+    // Straight to the engine, with no time passing after it.
+    const send = (settings, enabled = true) => harness.window.dispatchEvent(
+      new harness.window.MessageEvent('message', {
+        source: harness.window,
+        data: { channel: 'SLOWED_REVERB_YOUTUBE', type: 'APPLY', settings, enabled }
+      })
+    );
+
+    // All but the reverb itself is on its way at once.
+    send(SETTINGS);
+    assert.deepEqual(atWork(), [SATURATION]);
+    assert.equal(wet.valueAt(context.currentTime + 1), 0.35);
+    // Changes and the effect turned off before it was built.
+    send(SETTINGS);
+    send({ ...SETTINGS, reverb: 0 });
+    await harness.letTimePass(100);
+    assert.equal(context.convolvers[0].builds, 0);
+    send(SETTINGS);
+    send(SETTINGS, false);
+    await harness.letTimePass(100);
+    assert.equal(context.convolvers[0].builds, 0);
+
+    // Wanted by several changes in a row, it is built once.
+    for (const reverb of [10, 20, 30, 40]) send({ ...SETTINGS, reverb });
+    await harness.letTimePass(100);
+    assert.deepEqual(atWork(), [BOTH]);
+    assert.equal(context.convolvers[0].builds, 1);
+
+    // One that couldn't be built is tried again at the next change.
+    await set({ ...SETTINGS, reverb: 0 });
+    await harness.letTimePass(BRANCH_KEPT_MS);
+    const errors = [];
+    harness.window.addEventListener('error', (event) => {
+      event.preventDefault();
+      errors.push(event.message);
+    });
+    context.sampleRate = 24;
+    send(SETTINGS);
+    await waitFor(() => errors.length > 0);
+    assert.match(errors[0], /NotSupportedError/);
+    context.sampleRate = FakeAudioContext.sampleRate;
+    await set(SETTINGS);
+    assert.deepEqual(atWork(), [BOTH]);
+  });
+
+  // An effect fed from another node than the song would miss whatever is
+  // added to the graph between the two.
+  test('feeds the reverb, the saturation and the echo from the node that feeds the song', async (t) => {
+    const { context } = await pageWith(t, SETTINGS);
+    const song = inputsOf(context, context.gains[1]);
+    assert.equal(song.length, 1);
+    assert.deepEqual(inputsOf(context, context.convolvers[0]), song);
+    assert.deepEqual(inputsOf(context, context.waveShapers[0]), song);
+    assert.ok(inputsOf(context, context.delays[0]).includes(song[0]));
   });
 
   // Firefox's player clicks when its speed goes to normal speed itself or
@@ -1177,8 +1254,10 @@ describe('content script audio processing', () => {
     }
     // The engine takes in every new player at once.
     await waitFor(() => harness.context?.sources.length > 0);
+    await harness.letTimePass(0);
 
     assert.equal(harness.context.sources.length, 32);
+    assert.ok(harness.context.convolvers.every(({ builds }) => builds === 1));
     assert.equal(harness.context.buffers.length, 1);
   });
 

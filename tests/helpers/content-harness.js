@@ -87,6 +87,7 @@ class FakeAudioParam {
   }
 
   linearRampToValueAtTime(value, endTime) {
+    this.context?.countInTask('changes');
     this.ramps.push({ to: value, endTime });
     this.insert({ type: 'ramp', value, time: endTime });
   }
@@ -134,12 +135,12 @@ class FakeAudioNode {
 // 20 MB for it until `buffer` is null again.
 class FakeConvolver extends FakeAudioNode {
   builds = 0;
-  #sampleRate;
+  #context;
   #buffer = null;
 
   constructor(context) {
     super('convolver', context);
-    this.#sampleRate = context.sampleRate;
+    this.#context = context;
   }
 
   get buffer() {
@@ -148,10 +149,12 @@ class FakeConvolver extends FakeAudioNode {
 
   set buffer(buffer) {
     if (buffer) {
-      if (buffer.sampleRate !== this.#sampleRate) {
-        throw new Error(`NotSupportedError: a buffer at ${buffer.sampleRate} Hz in a context at ${this.#sampleRate} Hz`);
+      const { sampleRate } = this.#context;
+      if (buffer.sampleRate !== sampleRate) {
+        throw new Error(`NotSupportedError: a buffer at ${buffer.sampleRate} Hz in a context at ${sampleRate} Hz`);
       }
       this.builds++;
+      this.#context.countInTask('builds');
     }
     this.#buffer = buffer;
   }
@@ -182,7 +185,28 @@ class FakeAudioContext {
     this.buffers = [];
     this.convolvers = [];
     this.delays = [];
+    this.changesHeldUp = 0;
+    hide(this, 'task', null);
     FakeAudioContext.instances.push(this);
+  }
+
+  // Counts the changes scheduled in a task of the page that also built a
+  // reverb, before or after them (changesHeldUp). In Firefox the clock a page
+  // reads stands still for as long as a task runs, and what it scheduled
+  // reaches the sound when the task ends. Building a reverb can take longer
+  // than changes are scheduled ahead, so such a change comes too late, and
+  // jumps.
+  countInTask(what) {
+    if (!this.task) {
+      const task = { builds: 0, changes: 0 };
+      this.task = task;
+      // Runs once the task is over.
+      Promise.resolve().then(() => {
+        this.task = null;
+        if (task.builds > 0) this.changesHeldUp += task.changes;
+      });
+    }
+    this.task[what]++;
   }
 
   async resume() {
@@ -283,6 +307,11 @@ function branchesAtWork(context) {
     saturation: feeding(context.waveShapers[index]),
     echo: feeding(context.delays[index])
   }));
+}
+
+// The nodes that lead to `node`, by their ids.
+function inputsOf(context, node) {
+  return [...context.filters, ...context.gains].filter(({ connections }) => connections.some(({ target }) => target === node)).map(({ id }) => id);
 }
 
 async function createContentHarness(options = {}) {
@@ -508,4 +537,4 @@ async function createContentHarness(options = {}) {
   };
 }
 
-module.exports = { FakeAudioContext, FakeAudioNode, branchesAtWork, createContentHarness, releasedAs };
+module.exports = { FakeAudioContext, FakeAudioNode, branchesAtWork, createContentHarness, inputsOf, releasedAs };

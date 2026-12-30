@@ -448,6 +448,7 @@
     for (const [setting, branch] of Object.entries(pipeline.branches)) {
       if (wanted[setting] > 0) startBranch(branch);
       else if (branch.fed) unused.push(branch);
+      else stopBranch(branch);
     }
     if (unused.length === 0) return;
 
@@ -465,13 +466,28 @@
     pipeline.branchTimer = window.setTimeout(letGo, BRANCH_KEPT_MS);
   }
 
+  // The reverb is built in a task of its own, after the one that schedules the
+  // change it is for. Building it can hold up the page for longer than changes
+  // are scheduled ahead, and in Firefox the page's audio clock stands still
+  // until the task is over, and only then do the changes reach the sound: in
+  // the same task they would come too late, and jump. A hidden page's timers
+  // can run a second or more late. Then the reverb comes in that much later,
+  // and nothing else does.
   function startBranch(branch) {
-    if (branch.fed) return;
-    branch.fed = true;
-    branch.start();
+    if (branch.fed || branch.startTimer) return;
+    const start = () => {
+      branch.startTimer = null;
+      branch.start();
+      branch.fed = true;
+    };
+    if (branch.slowToStart) branch.startTimer = window.setTimeout(start, 0);
+    else start();
   }
 
+  // Also calls off a start that is still to come.
   function stopBranch(branch) {
+    window.clearTimeout(branch.startTimer);
+    branch.startTimer = null;
     if (!branch.fed) return;
     branch.fed = false;
     branch.stop();
@@ -687,10 +703,14 @@
       eqLow.connect(eqMid);
       eqMid.connect(eqHigh);
 
-      eqHigh.connect(dry).connect(mixed);
+      // What the song itself and every effect are made from, also when an effect
+      // is put into the graph later (branches, below).
+      const equalized = eqHigh;
+
+      equalized.connect(dry).connect(mixed);
       convolver.connect(wet).connect(mixed);
 
-      eqHigh.connect(delay);
+      equalized.connect(delay);
       delay.connect(createGain(context, ECHO_FEEDBACK)).connect(delay);
       delay.connect(echo).connect(mixed);
 
@@ -719,19 +739,21 @@
         branches: {
           reverb: {
             fed: false,
+            slowToStart: true,
+            startTimer: null,
             start() {
               convolver.buffer = impulseResponse ??= createImpulseResponse(context, REVERB_DURATION, REVERB_DECAY);
-              eqHigh.connect(convolver);
+              equalized.connect(convolver);
             },
             stop() {
-              eqHigh.disconnect(convolver);
+              equalized.disconnect(convolver);
               convolver.buffer = null;
             }
           },
           saturation: {
             fed: false,
-            start: () => eqHigh.connect(saturator),
-            stop: () => eqHigh.disconnect(saturator)
+            start: () => equalized.connect(saturator),
+            stop: () => equalized.disconnect(saturator)
           }
         },
         branchTimer: null,
@@ -802,9 +824,6 @@
     if (!connectPipeline(media, pipeline)) return;
 
     const settings = currentSettings;
-    // First, because building the reverb can take longer than the changes
-    // below are scheduled ahead.
-    useBranches(pipeline, settings);
     const live = isLiveMedia(media);
     liveStreamDetected = liveStreamDetected || live;
 
@@ -819,6 +838,7 @@
     // Room under the limiter for what the equalizer turns up.
     smoothTo(pipeline.mixed.gain, limiterHeadroom(settings));
 
+    useBranches(pipeline, settings);
     const reverbMix = settings.reverb / 100;
     smoothTo(pipeline.wet.gain, reverbMix * REVERB_WET_SCALE);
     smoothTo(pipeline.dry.gain, 1 - reverbMix * REVERB_DRY_DUCK);

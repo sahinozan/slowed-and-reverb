@@ -19,6 +19,7 @@
 // `sites` lists the engines it was put back into, each checked on its own.
 // `changes` picks the changes of settings a `transitions` control makes
 // (CHANGES in regression.js), so it doesn't sit through the rest of them.
+// `keptMs` is how long a copy keeps a reverb that isn't used.
 // `expect` lists the problems it must cause in each of them ({ code,
 // during }: the problem's message names the action or steady stretch where
 // it was heard, or one of a list of them).
@@ -62,6 +63,19 @@ function startFromNow(file) {
     find: 'const value = pathValue(path, start);\n    param.cancelScheduledValues(start);\n    param.linearRampToValueAtTime(value, start);',
     replace: 'const value = param.value;\n    param.cancelScheduledValues(start);\n    param.setValueAtTime(value, start);',
     label: "a change starts from the setting's value now, as before 3fbb1c3"
+  };
+}
+
+// The controls for the reverb needn't sit through the 10 s the engines keep
+// it for (`keptMs` in an entry, for the check to wait as long).
+const SHORT_KEPT_MS = 1000;
+
+function keptShorter(file) {
+  return {
+    file,
+    find: 'const BRANCH_KEPT_MS = 10000;',
+    replace: `const BRANCH_KEPT_MS = ${SHORT_KEPT_MS};`,
+    label: 'an unused reverb is let go sooner, to make the control shorter'
   };
 }
 
@@ -207,19 +221,54 @@ const HISTORY = [
     // with nothing else wrong.
     id: 'reverb-stays-out',
     commit: null,
-    defect: 'No reverb when it is turned up from 0 during a song: it was never put back into the graph',
+    defect: 'No reverb when it is turned up from 0 during a song, or when the effect is turned back on: it was never put back into the graph',
     kind: 'surrogate',
     note: 'Never shipped. The engines no longer connect the reverb when a setting uses it.',
     browsers: both,
-    check: 'the reverb as heard',
+    check: 'the reverb coming into use',
+    keptMs: SHORT_KEPT_MS,
     sites: ['youtube', 'spotify'],
-    mutations: ['youtube-main.js', 'spotify-main.js'].map((file) => ({
-      file,
-      find: 'if (wanted[setting] > 0) startBranch(branch);',
-      replace: 'if (wanted[setting] > 0) continue;',
-      label: 'a branch taken into use is not connected'
-    })),
-    expect: [{ code: 'channel-silent', during: 'after the song with reverb' }]
+    mutations: ['youtube-main.js', 'spotify-main.js'].flatMap((file) => [
+      keptShorter(file),
+      {
+        file,
+        find: 'if (wanted[setting] > 0) startBranch(branch);',
+        replace: 'if (wanted[setting] > 0) continue;',
+        label: 'a branch taken into use is not connected'
+      }
+    ]),
+    expect: [
+      { code: 'channel-silent', during: 'after the song with reverb turned up' },
+      { code: 'channel-silent', during: 'after the song with the effect on again' }
+    ]
+  },
+  {
+    // Found in review, before it shipped. Firefox's audio clock stands still
+    // for the page during a task, so a fade scheduled in the task that also
+    // builds the reverb comes too late and jumps. How often depends on how
+    // long the build takes, which is made long enough here (60 ms, as on a
+    // slow computer) for it to happen every time. Chromium's clock moves on.
+    id: 'reverb-built-with-its-change',
+    commit: null,
+    defect: 'A click in Firefox when the effect is turned back on with reverb: the reverb was built in the same task as the fades, which then came too late',
+    kind: 'narrow',
+    note: 'Never shipped. No commit is named because this control came with the change.',
+    browsers: ['firefox'],
+    check: 'the reverb coming into use',
+    keptMs: SHORT_KEPT_MS,
+    sites: ['youtube', 'spotify'],
+    mutations: ['youtube-main.js', 'spotify-main.js'].flatMap((file) => [
+      keptShorter(file),
+      {
+        file,
+        find: 'if (branch.slowToStart) branch.startTimer = window.setTimeout(start, 0);\n    else start();',
+        replace: 'start();\n    for (const from = performance.now(); branch.slowToStart && performance.now() - from < 60;);',
+        label: 'the reverb is built at once, slowly, among the changes'
+      }
+    ]),
+    // Turning reverb up only turns the song down a little, which this song's
+    // tones can hide, so the control asks for turning the effect on.
+    expect: [{ code: 'click', during: 'during turn on' }]
   },
   {
     id: '74032cc',

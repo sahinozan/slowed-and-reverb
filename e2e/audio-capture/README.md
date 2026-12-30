@@ -105,7 +105,8 @@ one number (`initialFrameLabel`) where the native clock confirms it.
 
 `regression.js` defines the checks and `metrics.js` the measurements
 (tested without a browser in `tests/audio-*.test.js`): speed, pitch and
-reverb; turning the effect on during a song; changes while it plays;
+reverb; the reverb coming into use during a song, also after the engine let
+it go; turning the effect on during a song; changes while it plays;
 Spotify's speed resets, a seek and the next song; and turning the
 extension off, removing and updating it.
 
