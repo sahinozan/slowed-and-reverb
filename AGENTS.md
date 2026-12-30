@@ -34,6 +34,19 @@ and `docs/checks.md` for commands and test coverage.
   layout-affecting popup state to `STATES` and a control for each layout defect
   fixed to `CONTROLS` (see `popup-change` skill).
 
+### Running them without waste
+
+- While you work, run the one test file you are changing
+  (`node --test tests/<name>.test.js`, or `npx playwright test
+  --config=playwright.ui.config.js <name>`). Run the whole of `npm run check`
+  once, when you are done.
+- Send a long run's output to a file and read its exit code and the file from
+  there. Don't run a suite again to see other lines of it, and don't pipe it
+  through `tail` or `grep`, which hides its exit code.
+- When you review a commit that CI has passed, don't repeat CI's suites on it.
+  Run only what tests a finding.
+- Wait for a long run in the background, not in a loop that sleeps.
+
 ## Generated files
 
 Never edit these by hand. Change the source, then regenerate:
