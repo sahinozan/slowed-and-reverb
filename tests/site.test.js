@@ -101,6 +101,22 @@ describe('website', () => {
     assert.ok(fs.existsSync(path.join(siteRoot, 'assets', 'audio', 'CREDITS.txt')));
   });
 
+  // Chromium is given the MP3 again and again, each copy placed right after
+  // the last, so the script has to know where in the file the song starts and
+  // ends. The encoder wrote that into the file's first frame.
+  test("the demo's script knows where its song starts and ends", () => {
+    const song = fs.readFileSync(path.join(siteRoot, 'assets', 'audio', 'start-again-loop.mp3'));
+    const info = song.indexOf('Info');
+    const frames = song.readUInt32BE(info + 8);
+    // Two 12-bit counts of samples that aren't the song: before it and after it.
+    const added = song.readUIntBE(info + 141, 3);
+    const [before, after] = [added >> 12, added & 0xfff];
+    const script = fs.readFileSync(path.join(siteRoot, 'demo-audio.js'), 'utf8');
+    const constant = (name) => Number(script.match(new RegExp(`const ${name} = (\\d+)`))[1]);
+    assert.equal(constant('LOOP_LEAD_IN'), before);
+    assert.equal(constant('LOOP_SECONDS'), (frames * 1152 - before - after) / 44100);
+  });
+
   test('the social preview image matches what the pages declare', () => {
     const png = fs.readFileSync(path.join(siteRoot, 'assets', 'og-card.png'));
     const size = [png.readUInt32BE(16), png.readUInt32BE(20)];

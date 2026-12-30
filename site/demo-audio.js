@@ -32,16 +32,19 @@ window.SRDemo = (function () {
   let context = null;
   let media = null;
   let pipeline = null;
-  let loopUrl = null;
   let loading = false;
   let error = null;
   let wanted = { settings: { ...NEUTRAL }, enabled: false };
   const listeners = new Set();
 
   function snapshot() {
+    const playing = Boolean(media && !media.paused);
+    // The song has to arrive first, at the start or after the download stalls.
+    // Going back to the start of a WAV isn't waiting.
+    const waiting = playing && !media.seeking && media.readyState < media.HAVE_FUTURE_DATA;
     return {
-      playing: Boolean(media && !media.paused),
-      loading,
+      playing: playing && !waiting,
+      loading: loading || waiting,
       error,
       settings: wanted.settings,
       enabled: wanted.enabled
@@ -56,9 +59,71 @@ window.SRDemo = (function () {
   // Cut from 2:29.46 to 2:53.46, level reduced, with the first 20 ms crossfaded
   // into what follows the cut so the seam is silent. See assets/audio/CREDITS.txt.
   const LOOP_SRC = new URL('assets/audio/start-again-loop.mp3', document.currentScript.src).href;
+  const LOOP_SECONDS = 24;
+  // The silence the encoder put before the song. A decoder adds 529 samples
+  // more, which the browser takes out by itself.
+  const LOOP_LEAD_IN = 576 / 44100;
 
-  // Decoded and rewritten as WAV because an <audio> element loops a WAV
-  // without a gap, which it does not promise for MP3.
+  // Chromium starts an MP3 only once all of it has arrived, unless a script
+  // hands it over in pieces. Safari may take pieces too, but that's untested,
+  // so it's left out.
+  const TAKES_PIECES = window.navigator.userAgent.includes('Chrome/') &&
+    window.MediaSource?.isTypeSupported('audio/mpeg');
+
+  // The address the <audio> element gets the song from. In Firefox, that's the
+  // MP3: it plays while it downloads and loops without a gap.
+  async function songUrl() {
+    if (LIMITER_IN_FIREFOX) return LOOP_SRC;
+    if (TAKES_PIECES) return URL.createObjectURL(songInPieces());
+    return URL.createObjectURL(wavBlob(await loadLoop()));
+  }
+
+  // Hands the song over as it downloads, then again and again, each time a
+  // loop later. So there's no jump back to the start, which takes Chromium
+  // about 12 ms of silence.
+  function songInPieces() {
+    const source = new window.MediaSource();
+    source.addEventListener('sourceopen', async () => {
+      try {
+        const response = await fetch(LOOP_SRC);
+        if (!response.ok) throw new Error(`Demo loop: HTTP ${response.status}`);
+        const buffer = source.addSourceBuffer('audio/mpeg');
+        const append = (bytes) => new Promise((resolve) => {
+          buffer.addEventListener('updateend', resolve, { once: true });
+          buffer.appendBuffer(bytes);
+        });
+        const place = (start) => {
+          buffer.abort();
+          buffer.timestampOffset = start - LOOP_LEAD_IN;
+          buffer.appendWindowEnd = start + LOOP_SECONDS;
+          buffer.appendWindowStart = start;
+        };
+
+        const pieces = [];
+        const reader = response.body.getReader();
+        place(0);
+        for (let read = await reader.read(); !read.done; read = await reader.read()) {
+          pieces.push(read.value);
+          await append(read.value);
+        }
+        const song = await new Blob(pieces).arrayBuffer();
+        for (let start = LOOP_SECONDS; ; start += LOOP_SECONDS) {
+          place(start);
+          await append(song);
+          // The next copy is added once this one plays.
+          while (media.currentTime < start) {
+            await new Promise((resolve) => media.addEventListener('timeupdate', resolve, { once: true }));
+          }
+        }
+      } catch {
+        if (source.readyState === 'open') source.endOfStream('network');
+      }
+    }, { once: true });
+    return source;
+  }
+
+  // For any other browser: decoded and rewritten as WAV because an <audio>
+  // element loops a WAV without a gap, which it does not promise for MP3.
   async function loadLoop() {
     const response = await fetch(LOOP_SRC);
     if (!response.ok) throw new Error(`Demo loop: HTTP ${response.status}`);
@@ -309,10 +374,19 @@ window.SRDemo = (function () {
 
   function buildPipeline() {
     context = new AudioContext();
-    media = new Audio(loopUrl);
-    media.loop = true;
-    media.addEventListener('play', emit);
-    media.addEventListener('pause', emit);
+    media = new Audio();
+    // While it's set to loop, Firefox doesn't tell the page when the song runs
+    // dry, so there it's set once all of the song has arrived.
+    media.loop = !LIMITER_IN_FIREFOX;
+    media.addEventListener('suspend', () => { media.loop = true; });
+    for (const type of ['play', 'pause', 'waiting', 'playing']) media.addEventListener(type, emit);
+    // The song can't be had, or stopped arriving. The next press asks for it again.
+    media.addEventListener('error', () => {
+      media.pause();
+      loading = false;
+      error = 'failed';
+      emit();
+    });
 
     const source = context.createMediaElementSource(media);
     const stereoInput = context.createGain();
@@ -404,8 +478,9 @@ window.SRDemo = (function () {
     error = null;
     emit();
     try {
-      if (!loopUrl) loopUrl = URL.createObjectURL(wavBlob(await loadLoop()));
+      const url = media && !media.error ? null : await songUrl();
       if (!pipeline) buildPipeline();
+      if (url) media.src = url;
       await context.resume();
       applyNow();
       await media.play();

@@ -16,7 +16,9 @@
 // attaches what the demo's audio did, step by step (demo-playback.json), so a
 // song that doesn't start shows where it stopped.
 
+const fs = require('node:fs');
 const http = require('node:http');
+const path = require('node:path');
 const { expect, test: base } = require('@playwright/test');
 
 const { requestPathname } = require('../../scripts/request-target');
@@ -40,6 +42,9 @@ const PLAYBACK = '@playback';
 // The page's own icon. site/site.js swaps it for one drawn in the theme's
 // colors, and Firefox stops loading the old one if it hasn't arrived yet.
 const ICON = '/assets/icon.svg';
+
+// The demo's song.
+const SONG = '/assets/audio/start-again-loop.mp3';
 
 // Runs in every page the tests open: tells the guard each time the page
 // changes its icon's address, with the theme's logo colors (styles.css) at
@@ -113,6 +118,13 @@ const test = base.extend({
         const hold = holds.get(pathname);
         if (!hold) return serve(request, response);
         hold.arrived();
+        if (hold.after) {
+          const body = fs.readFileSync(path.join(__dirname, '..', '..', 'site', pathname));
+          response.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': body.length, 'cache-control': 'no-store' });
+          response.write(body.subarray(0, hold.after));
+          hold.released.then(() => (hold.drop ? request.socket.destroy() : response.end(body.subarray(hold.after))));
+          return;
+        }
         if (hold.drop) return request.socket.destroy();
         hold.released.then(() => {
           if (!response.destroyed) serve(request, response);
@@ -131,15 +143,17 @@ const test = base.extend({
 
   // `hold(pathname)` makes the server hold back its answers to that address,
   // the real file, until `release()`, 10 seconds or the test's end; with
-  // `{ drop: true }`, it drops their connections instead. `arrived` resolves
-  // when the first request reaches the server.
+  // `{ drop: true }`, it drops their connections instead. With `{ after }`, it
+  // sends that many bytes of the song first, and holds or drops the rest at
+  // `release()`. `arrived` resolves when the first request reaches the server.
   hold: async ({ siteServer }, use) => {
     const releases = [];
-    await use((pathname, { drop = false } = {}) => {
+    await use((pathname, { drop = false, after = 0 } = {}) => {
       let arrived;
       let release;
       const entry = {
         drop,
+        after,
         arrived: () => arrived(),
         released: new Promise((resolve) => { release = resolve; })
       };
@@ -279,6 +293,19 @@ function recordPlayback() {
     const result = fetch.call(this, input, ...rest);
     return url.endsWith('.mp3') ? track('fetch the song', url, result) : result;
   };
+  // In Firefox the <audio> element fetches the song itself.
+  const address = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+  Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+    ...address,
+    set(url) {
+      address.set.call(this, url);
+      if (!String(url).endsWith('.mp3')) return;
+      track('fetch the song', url, new Promise((resolve, reject) => {
+        this.addEventListener('loadedmetadata', () => resolve(), { once: true });
+        this.addEventListener('error', () => reject(new Error(this.error.message)), { once: true });
+      })).catch(() => {});
+    }
+  });
   const decode = BaseAudioContext.prototype.decodeAudioData;
   BaseAudioContext.prototype.decodeAudioData = function (...args) {
     return track('decode the song', this.constructor.name, decode.apply(this, args));
@@ -493,6 +520,81 @@ test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, a
   await page.waitForTimeout(300);
   expect((await media(page)).time).toBe(stopped);
   await expect(page.locator('#play-error')).toBeHidden();
+});
+
+// On a slow connection the song starts with what has arrived. When that runs
+// out, the page shows it's waiting instead of looking as if it plays.
+test(`the demo starts before the whole song is here, and waits for the rest ${PLAYBACK}`, async ({ page, siteUrl, hold }) => {
+  await openHome(page, siteUrl);
+  // About 3 seconds of 24: the rest comes only at release().
+  const rest = hold(SONG, { after: 60_000 });
+  await expectDemoPlays(page);
+  const play = page.locator('#play');
+  await expect(play, 'the play button shows waiting').toBeDisabled();
+  await expect(play).toHaveAttribute('aria-pressed', 'false');
+  const stopped = (await media(page)).time;
+  expect(stopped).toBeLessThan(4);
+
+  rest.release();
+  await expect(play).toHaveAttribute('aria-pressed', 'true');
+  await expect(play).toBeEnabled();
+  await expect.poll(async () => (await media(page)).time).toBeGreaterThan(stopped + 0.25);
+  await expect(page.locator('#play-error')).toBeHidden();
+});
+
+test(`the demo can be started again after its download broke off ${PLAYBACK}`, async ({ page, siteUrl, guard, hold }) => {
+  await openHome(page, siteUrl);
+  const rest = hold(SONG, { after: 240_000, drop: true });
+  await expectDemoPlays(page);
+  rest.release();
+  await expect(page.locator('#play-error')).toHaveText("The demo song couldn't play in this browser.");
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+  // Chromium's console error doesn't name the file.
+  expect(guard.take().filter((problem) => !/start-again-loop\.mp3|ERR_CONTENT_LENGTH_MISMATCH/.test(problem))).toEqual([]);
+
+  await expectDemoPlays(page, { name: 'demo-playback-again.json' });
+  await expect(page.locator('#play-error')).toBeHidden();
+});
+
+// Jumps to just before the song's end, twice: it must go on past it, also
+// the second time, which in Chromium is a copy of the song added meanwhile.
+test(`the demo song loops ${PLAYBACK}`, async ({ page, siteUrl, browserName }) => {
+  await openHome(page, siteUrl);
+  await expectDemoPlays(page);
+  const go = (time) => page.evaluate((to) => { window.__playback.played[0].currentTime = to; }, time);
+  // How far into the song it is, in seconds. Chromium's clock runs on.
+  const place = async () => (await media(page)).time % 24;
+  for (const end of browserName === 'firefox' ? [24, 24] : [24, 48]) {
+    await go(end - 0.5);
+    await expect.poll(place).toBeGreaterThan(23);
+    await expect.poll(place).toBeLessThan(10);
+    const start = await place();
+    await expect.poll(place).toBeGreaterThan(start + 0.25);
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
+  }
+});
+
+// What Safari gets: the whole song first, rewritten as WAV.
+test(`the demo plays and loops in a browser it doesn't know ${PLAYBACK}`, async ({ page, siteUrl, guard }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window.navigator, 'userAgent', { value: 'Version/26.0 Safari/605.1.15' });
+  });
+  await openHome(page, siteUrl);
+  const { steps } = await expectDemoPlays(page);
+  expect(steps.map(({ step }) => step)).toEqual(
+    ['fetch the song', 'decode the song', 'resume the audio context', 'start the <audio> element']
+  );
+  // Going back to the start isn't shown as waiting for the song.
+  await page.evaluate(() => {
+    window.__waited = 0;
+    window.SRDemo.subscribe(({ loading }) => { window.__waited += Number(loading); });
+    window.__playback.played[0].currentTime = 23.5;
+  });
+  await expect.poll(async () => (await media(page)).time).toBeGreaterThan(23.5);
+  await expect.poll(async () => (await media(page)).time).toBeLessThan(10);
+  expect(await page.evaluate(() => window.__waited)).toBe(0);
+  // Chromium stops reading the WAV where it was when it jumps.
+  expect(guard.take().filter((problem) => !/^request failed: blob:.* \(net::ERR_ABORTED\)$/.test(problem))).toEqual([]);
 });
 
 test("the popup's theme colors the page and the next page", async ({ page, siteUrl }) => {
@@ -797,31 +899,33 @@ test.describe('site controls', () => {
     await expect(page.locator('#speed-out')).toHaveText('0.80×');
   });
 
-  test("notices when the demo song doesn't play", async ({ page, siteUrl, guard }) => {
-    await page.route('**/assets/audio/start-again-loop.mp3', (route) => route.fulfill({ status: 404, body: '' }));
+  test("notices when the demo song doesn't play", async ({ page, siteUrl, guard, browserName }) => {
+    await page.route(`**${SONG}`, (route) => route.fulfill({ status: 404, body: '' }));
     await openHome(page, siteUrl);
     const failure = await expectDemoPlays(page, { timeout: 1_500 }).then(() => null, (error) => error);
     expect(failure, 'the demo must not play').not.toBeNull();
     await expect(page.locator('#play-error')).toHaveText("The demo song couldn't play in this browser.");
     expect(guard.take()).toContainEqual(expect.stringMatching(/^HTTP 404: .*start-again-loop\.mp3$/));
-    // The record shows the song was fetched, refused, and nothing else was tried.
-    expect(failure.playback.waitingFor).toEqual([]);
-    expect(failure.playback.steps).toEqual([
-      expect.objectContaining({ step: 'fetch the song', outcome: 'resolved', value: 'HTTP 404' })
+    // The record shows the song was fetched once, refused, and never started.
+    const steps = (name) => failure.playback.steps.filter(({ step }) => step === name);
+    expect(steps('fetch the song')).toEqual([
+      expect.objectContaining(browserName === 'firefox'
+        ? { outcome: 'rejected', value: expect.stringContaining('404') }
+        : { outcome: 'resolved', value: 'HTTP 404' })
     ]);
+    expect(steps('start the <audio> element').filter(({ outcome }) => outcome !== 'rejected')).toEqual([]);
     expect(failure.playback.demo).toMatchObject({ loading: false, playing: false, error: 'failed' });
   });
 
   // A song that never arrives leaves the play button waiting, as a missing
   // sound device can. The error has to say which step is still waiting.
   test('says which step a demo that never starts is waiting for', async ({ page, siteUrl }) => {
-    await page.route('**/assets/audio/start-again-loop.mp3', () => new Promise(() => {}));
+    await page.route(`**${SONG}`, () => new Promise(() => {}));
     await openHome(page, siteUrl);
     const failure = await expectDemoPlays(page, { timeout: 1_500 }).then(() => null, (error) => error);
     expect(failure, 'the demo must not play').not.toBeNull();
-    expect(failure.message).toContain('still waiting to fetch the song');
-    expect(failure.playback.waitingFor).toEqual(['fetch the song']);
-    expect(failure.playback.contexts).toEqual([]);
+    expect(failure.message).toMatch(/still waiting to [^;]*fetch the song/);
+    expect(failure.playback.waitingFor).toContain('fetch the song');
     expect(failure.playback.demo).toMatchObject({ loading: true, playing: false, error: null });
     await expect(page.locator('#play')).toBeDisabled();
   });

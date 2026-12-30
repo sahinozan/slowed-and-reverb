@@ -66,8 +66,15 @@ which part needs a sound device). It runs in CI for every change to `site/`.
 Beroza featuring Snowflake & Subliminal, licensed CC BY 3.0. The license needs
 the credit and a note that the clip was changed, so both pages that play it
 carry a credit line with links to the source and the license. The exact edit
-is described in `assets/audio/CREDITS.txt`. `demo-audio.js` decodes the file and
-loops it as WAV, because an `<audio>` element does not loop MP3 without a gap.
+is described in `assets/audio/CREDITS.txt`.
+
+`demo-audio.js` starts the song while it still downloads. Firefox's `<audio>`
+element does that with the MP3 itself. Chromium's waits for the whole file, so
+there the script hands it the MP3 in pieces, and then the whole song again and
+again, so it never jumps back to the start. Any other browser, Safari too,
+downloads the whole song first and loops it as WAV, because an `<audio>`
+element doesn't promise to loop an MP3 without a gap. With another song, two
+numbers in the script change too; `tests/site.test.js` checks them.
 
 ## Font
 
