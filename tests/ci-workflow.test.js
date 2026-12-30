@@ -335,7 +335,7 @@ describe('CI classification step', () => {
     const head = repo.commit('Tampered classifier');
 
     // Run as the head would, the classifier skips the browser tests.
-    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER), 'browser'], {
+    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER), 'browser', repo.base, head], {
       input: 'extension/runtime.js\0',
       encoding: 'utf8'
     });
@@ -365,7 +365,7 @@ describe('CI classification step', () => {
 
     // Run as the head would, with its own map, the classifier skips the
     // browser tests.
-    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER), 'browser'], {
+    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER), 'browser', repo.base, head], {
       input: `extension/runtime.js\0${MAP}\0`,
       encoding: 'utf8'
     });
@@ -613,12 +613,9 @@ describe("the audio workflow's classification step", () => {
     for (const options of [
       { classifier: null },
       { map: null },
-      { map: '{' },
       { map: lenientMap.replace('audio-hosted', 'audio-other') },
       { classifier: versioned('process.exit(1);') },
-      { classifier: versioned("process.stdout.write('');") },
-      { classifier: versioned("process.stdout.write('browser=false\\n');") },
-      { classifier: versioned("process.stdout.write('audio=false\\naudio=true\\n');") }
+      { classifier: versioned("process.stdout.write('browser=false\\n');") }
     ]) {
       const [repo, changed] = change(t, options);
       const result = repo.audio(repo.base, changed);

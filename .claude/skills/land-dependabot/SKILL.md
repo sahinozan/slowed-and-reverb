@@ -16,11 +16,12 @@ Take one at a time: each merge changes `main` under the others.
    Read the release notes it quotes for anything that changes how the tests
    or the build behave.
 2. **See what it needs.** `npm run checks:for -- <the files it changes>`
-   lists the checks. For the lockfile that includes the dependency audit,
-   and the browser tests and hosted audio suites if the update reaches what
-   they load: `@playwright/test`, `puppeteer-core` and what those install.
-   CI compares the lockfiles, and runs both when it can't tell. For a
-   workflow it is every check CI decides.
+   lists the checks. For the lockfile that includes the browser tests, the
+   hosted audio suites and the dependency audit; for a workflow, every check
+   CI decides. The command sees only paths. CI also compares the lockfiles,
+   and skips the browser tests and the audio suites for an update that
+   doesn't reach what they load: `@playwright/test`, `puppeteer-core` and
+   what those install.
 3. **Bring it up to date with `main`.** If it is behind, comment
    `@dependabot rebase` on it and wait for the new commit. The runs count
    only on the final commit.
@@ -28,9 +29,9 @@ Take one at a time: each merge changes `main` under the others.
    - CI's required check, "Lint, test, and package".
    - The "Audio suites" workflow when the map asks for `audio-hosted`: both
      jobs passed, none skipped or canceled. It isn't a required check, so
-     look. For an update to the other tools, both jobs skipped is right if
-     that run's "Classify changes for the audio suites" job passed and says
-     they aren't needed. If that job failed, the suites have to have run.
+     look. For an update to the other tools they are skipped, which GitHub
+     shows as one entry, not two jobs. That is right if the run's "Classify
+     changes for the audio suites" job passed and says they aren't needed.
    - The "Dependency audit" workflow when the map asks for
      `dependency-audit`: it passed. If not, run
      `npm run audit:dependencies -- <folder>` on the branch and read the

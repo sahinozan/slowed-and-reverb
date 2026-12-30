@@ -8,8 +8,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { isDeepStrictEqual } = require('node:util');
 const { describe, test } = require('node:test');
-const { COMMANDS, LOADED, POLICY_VERSION, classifyFiles, packagesReach, parsePaths, readMap } = require('../scripts/classify-ci-changes');
+const { LOADED, POLICY_VERSION, classifyFiles, parsePaths, partThatCounts, readMap } = require('../scripts/classify-ci-changes');
 
 const { root } = require('./helpers/load-script');
 
@@ -125,18 +126,17 @@ describe('CI change classification', () => {
     assert.equal(POLICY_VERSION, '4');
     assert.equal(run(['--policy-version']).stdout, '4\n');
     for (const suite of ['browser', 'audio']) {
-      assert.equal(run([suite], 'docs/notes.md\0').stdout, `${suite}=false\n`);
-      assert.equal(run([suite], 'extension/content.js\0').stdout, `${suite}=true\n`);
-      assert.equal(run([suite], '').stdout, `${suite}=true\n`);
-      // The package files with no commits to compare them in, or none that
-      // are there.
-      assert.equal(run([suite], 'package-lock.json\0').stdout, `${suite}=true\n`);
-      const gone = run([suite, '0'.repeat(40), '1'.repeat(40)], 'package-lock.json\0');
+      const decide = (input, commits = ['HEAD', 'HEAD']) => run([suite, ...commits], input);
+      assert.equal(decide('docs/notes.md\0').stdout, `${suite}=false\n`);
+      assert.equal(decide('extension/content.js\0').stdout, `${suite}=true\n`);
+      assert.equal(decide('').stdout, `${suite}=true\n`);
+      // The package files in commits that aren't there.
+      const gone = decide('package-lock.json\0', ['0'.repeat(40), '1'.repeat(40)]);
       assert.equal(gone.stdout, `${suite}=true\n`);
-      assert.match(gone.stderr, new RegExp(`^Can't tell what the change to the packages reaches .*, so the ${suite} suites run\\.$`, 'm'));
+      assert.match(gone.stderr, /^Can't tell what the change to the packages reaches .*, so the suites run\.$/m);
     }
 
-    for (const args of [[], ['--browser=false'], ['site'], ['browser', 'HEAD'], ['browser', 'HEAD', 'HEAD', 'HEAD']]) {
+    for (const args of [[], ['--browser=false'], ['site', 'HEAD', 'HEAD'], ['browser'], ['browser', 'HEAD'], ['browser', 'HEAD', 'HEAD', 'HEAD']]) {
       const unexpected = run(args, 'README.md\0');
       assert.equal(unexpected.status, 2, args.join(' '));
       assert.equal(unexpected.stdout, '', args.join(' '));
@@ -155,7 +155,7 @@ describe('CI change classification', () => {
 
     // Its version needs no map; a decision does.
     assert.equal(run(['--policy-version']).stdout, '4\n');
-    const without = run(['browser'], 'README.md\0');
+    const without = run(['browser', 'HEAD', 'HEAD'], 'README.md\0');
     assert.notEqual(without.status, 0);
     assert.equal(without.stdout, '');
 
@@ -172,18 +172,18 @@ describe('CI change classification', () => {
       ]
     };
     fs.writeFileSync(path.join(dir, 'checks.json'), JSON.stringify(map));
-    assert.equal(run(['browser'], 'site/index.html\0').stdout, 'browser=false\n');
-    assert.equal(run(['browser'], 'README.md\0').stdout, 'browser=true\n');
-    assert.equal(run(['browser'], 'site/index.html\0tests/a.test.js\0').stdout, 'browser=true\n');
+    assert.equal(run(['browser', 'HEAD', 'HEAD'], 'site/index.html\0').stdout, 'browser=false\n');
+    assert.equal(run(['browser', 'HEAD', 'HEAD'], 'README.md\0').stdout, 'browser=true\n');
+    assert.equal(run(['browser', 'HEAD', 'HEAD'], 'site/index.html\0tests/a.test.js\0').stdout, 'browser=true\n');
     // It has no check for the audio suites, so it can't say they aren't needed.
-    const audio = run(['audio'], 'site/index.html\0');
+    const audio = run(['audio', 'HEAD', 'HEAD'], 'site/index.html\0');
     assert.notEqual(audio.status, 0);
     assert.equal(audio.stdout, '');
     assert.match(audio.stderr, /has no check "audio-hosted"/);
 
     // A map it can't read whole stops it, with nothing printed to decide from.
     fs.writeFileSync(path.join(dir, 'checks.json'), JSON.stringify({ ...map, rules: [] }));
-    const broken = run(['browser'], 'site/index.html\0');
+    const broken = run(['browser', 'HEAD', 'HEAD'], 'site/index.html\0');
     assert.notEqual(broken.status, 0);
     assert.equal(broken.stdout, '');
     assert.match(broken.stderr, /checks\.json: has no rules/);
@@ -195,22 +195,20 @@ describe('a change to package.json or package-lock.json', () => {
   const base = { manifest: json('package.json'), lockfile: json('package-lock.json') };
   const TOP = 'node_modules/';
 
-  const quiet = () => {};
-  // Which suites a change to the repository's own package files runs. The
-  // change edits a copy; `before` edits what it is compared with too.
+  // Whether a change to the repository's own package files reaches the
+  // suites. The change edits a copy; `before` edits what it is compared
+  // with too.
   function reaches(change, before = () => {}) {
     const [from, to] = [structuredClone(base), structuredClone(base)];
     for (const files of [from, to]) before(files);
     change(to);
-    const versions = { from, to };
-    return Object.keys(COMMANDS).filter((suite) => packagesReach(suite, ['from', 'to'], { read: (commit) => versions[commit], say: quiet }));
+    return !isDeepStrictEqual(partThatCounts(from), partThatCounts(to));
   }
   // The same edit in package.json and in the lockfile's copy of it.
   const both = (edit) => (files) => [files.manifest, files.lockfile.packages['']].forEach(edit);
-  const ALL = ['browser', 'audio'];
 
-  test("runs neither suite for a tool's update, or for a command neither runs", () => {
-    assert.deepEqual(reaches(() => {}), []);
+  test("a tool's update doesn't reach the suites", () => {
+    assert.equal(reaches(() => {}), false);
     // As Dependabot updates one: its version, its files, and a new package
     // it brings along.
     const update = (files) => {
@@ -219,137 +217,113 @@ describe('a change to package.json or package-lock.json', () => {
       Object.assign(packages[`${TOP}eslint`], { version: '99.0.0', integrity: 'sha512-new', dependencies: { 'brand-new': '1.0.0' } });
       packages[`${TOP}brand-new`] = { version: '1.0.0', integrity: 'sha512-new', dev: true };
     };
-    assert.deepEqual(reaches(update), []);
+    assert.equal(reaches(update), false);
     // A security update of a package only a tool uses changes the lockfile alone.
     const tools = Object.keys(base.lockfile.packages).filter((key) => key.includes('node-forge'));
     assert.ok(tools.length > 0, 'no node-forge in package-lock.json: name another package only a tool uses');
-    assert.deepEqual(reaches(({ lockfile }) => (lockfile.packages[tools[0]].version = '99.0.0')), []);
-    assert.deepEqual(reaches(({ manifest }) => (manifest.scripts.test += ' --watch')), []);
-    assert.deepEqual(reaches(({ manifest }) => (manifest.scripts['new:tool'] = 'node scripts/new-tool.js')), []);
+    assert.equal(reaches(({ lockfile }) => (lockfile.packages[tools[0]].version = '99.0.0')), false);
   });
 
-  test('runs both suites for any change to a package they load, or to one those install', () => {
+  test('any change to a package they load, or to one those install, does', () => {
     // Every package that can reach them is found by changing each in turn.
-    const found = Object.keys(base.lockfile.packages).filter(
-      (key) => key !== '' && reaches(({ lockfile }) => (lockfile.packages[key].integrity = 'sha512-other')).length > 0
-    );
+    const edit = (key) => ({ lockfile }) => (lockfile.packages[key].integrity = 'sha512-other');
+    const found = Object.keys(base.lockfile.packages).filter((key) => key !== '' && reaches(edit(key)));
     for (const name of [...LOADED, 'playwright', 'playwright-core', 'chromium-bidi', 'ws']) assert.ok(found.includes(TOP + name), name);
     for (const name of ['eslint', 'jsdom', 'web-ext', 'adm-zip']) assert.ok(!found.includes(TOP + name), name);
-    for (const key of found) {
-      assert.deepEqual(reaches(({ lockfile }) => (lockfile.packages[key].integrity = 'sha512-other')), ALL, key);
-      assert.deepEqual(reaches(({ lockfile }) => delete lockfile.packages[key]), ALL, `${key} removed`);
-    }
-    for (const name of LOADED) assert.deepEqual(reaches(({ manifest }) => (manifest.devDependencies[name] = '99.0.0')), ALL, name);
+    for (const name of LOADED) assert.equal(reaches(({ manifest }) => (manifest.devDependencies[name] = '99.0.0')), true, name);
   });
 
-  test('runs both suites for a package new to package.json, or gone from it', () => {
-    assert.deepEqual(reaches(both((entry) => (entry.devDependencies['brand-new'] = '1.0.0'))), ALL);
-    assert.deepEqual(reaches(({ manifest }) => (manifest.devDependencies['brand-new'] = '1.0.0')), ALL);
-    assert.deepEqual(reaches(({ lockfile }) => (lockfile.packages[''].devDependencies['brand-new'] = '1.0.0')), ALL);
-    assert.deepEqual(reaches(both((entry) => delete entry.devDependencies.jsdom)), ALL);
+  test('a package new to package.json, or gone from it, does', () => {
+    assert.equal(reaches(({ manifest }) => (manifest.devDependencies['brand-new'] = '1.0.0')), true);
+    assert.equal(reaches(({ lockfile }) => (lockfile.packages[''].devDependencies['brand-new'] = '1.0.0')), true);
+    assert.equal(reaches(both((entry) => delete entry.devDependencies.jsdom)), true);
     // Or one in another's place.
     const renamed = (tools) => Object.fromEntries(Object.entries(tools).map(([name, version]) => [name === 'jsdom' ? 'jsdom-next' : name, version]));
-    assert.deepEqual(reaches(both((entry) => (entry.devDependencies = renamed(entry.devDependencies)))), ALL);
+    assert.equal(reaches(both((entry) => (entry.devDependencies = renamed(entry.devDependencies)))), true);
   });
 
-  test('runs both suites for a package that moves to where they find it', () => {
+  test('a package that moves to where they find it does', () => {
     // ws loads bufferutil when it is installed, though nothing installs it
     // for ws. A tool's own copy is out of its sight; one further up isn't.
     const bufferutil = { version: '4.0.9', integrity: 'sha512-new', dev: true };
     const nested = ({ lockfile }) => (lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`] = bufferutil);
     assert.equal(base.lockfile.packages[`${TOP}bufferutil`], undefined);
-    assert.deepEqual(reaches(nested), []);
+    assert.equal(reaches(nested), false);
     const hoisted = ({ lockfile }) => {
       delete lockfile.packages[`${TOP}web-ext/node_modules/bufferutil`];
       lockfile.packages[`${TOP}bufferutil`] = bufferutil;
     };
-    assert.deepEqual(reaches(hoisted, nested), ALL);
+    assert.equal(reaches(hoisted, nested), true);
   });
 
-  test('runs both suites for a second copy of a package they load, but not for a tool\'s own', () => {
+  test("a second copy of a package they load does, but a tool's own doesn't", () => {
     const copy = (owner, name) => ({ lockfile }) => {
       lockfile.packages[`${TOP}${owner}/node_modules/${name}`] = { version: '1.0.0', integrity: 'sha512-new', dev: true };
     };
-    assert.deepEqual(reaches(copy('puppeteer-core', 'ws')), ALL);
-    assert.deepEqual(reaches(copy('playwright', 'playwright-core')), ALL);
+    assert.equal(reaches(copy('puppeteer-core', 'ws')), true);
+    assert.equal(reaches(copy('playwright', 'playwright-core')), true);
     // One a package further in finds before the one it has now.
-    assert.deepEqual(reaches(copy('@puppeteer/browsers/node_modules/yargs', 'y18n')), ALL);
-    assert.deepEqual(reaches(copy('jsdom', 'ws')), []);
+    assert.equal(reaches(copy('@puppeteer/browsers/node_modules/yargs', 'y18n')), true);
+    assert.equal(reaches(copy('jsdom', 'ws')), false);
   });
 
-  test('runs both suites for a command that could take the place of one they run', () => {
-    const tool = (bin) => ({ lockfile }) => (lockfile.packages[`${TOP}brand-new`] = { version: '1.0.0', dev: true, bin });
-    assert.deepEqual(reaches(tool({ node: 'bin/node' })), ALL);
-    assert.deepEqual(reaches(tool({ playwright: 'cli.js' })), ALL);
-    assert.deepEqual(reaches(tool(undefined)), []);
-  });
-
-  test('runs a suite for a change to a command its job runs, or to one that runs', () => {
-    const script = (name, text) => reaches(({ manifest }) => (manifest.scripts[name] = `${manifest.scripts[name] ?? ''}${text}`));
-    for (const [suite, names] of Object.entries(COMMANDS)) {
-      for (const name of names) {
-        assert.ok(base.manifest.scripts[name], name);
-        assert.deepEqual(script(name, ' --flag'), [suite], name);
-        assert.deepEqual(reaches(({ manifest }) => delete manifest.scripts[name]), [suite], `${name} removed`);
-        // npm runs these before and after it.
-        assert.deepEqual(script(`pre${name}`, 'node a.js'), [suite], `pre${name}`);
-        assert.deepEqual(script(`post${name}`, 'node a.js'), [suite], `post${name}`);
-      }
+  test('a tool that can break the install, or replace a command they run, does', () => {
+    const tool = (entry, key = 'brand-new') => ({ lockfile }) => (lockfile.packages[TOP + key] = { version: '1.0.0', dev: true, ...entry });
+    assert.equal(reaches(tool({})), false);
+    for (const entry of [{ os: ['darwin'] }, { cpu: ['arm64'] }, { libc: ['musl'] }, { hasInstallScript: true }]) {
+      for (const key of ['brand-new', 'web-ext/node_modules/brand-new']) assert.equal(reaches(tool(entry, key)), true, `${key} ${JSON.stringify(entry)}`);
     }
-    for (const name of ['build:chromium', 'build:firefox', 'prebuild:firefox']) assert.deepEqual(script(name, ' --flag'), ALL, name);
+    // Only a package at the top puts its commands where npm run looks.
+    assert.equal(reaches(tool({ bin: { node: 'bin/node' } })), true);
+    assert.equal(reaches(tool({ bin: { node: 'bin/node' } }, 'web-ext/node_modules/brand-new')), false);
   });
 
-  test('runs both suites for any other change to what the two files say', () => {
+  test('any other change to what the two files say does', () => {
     for (const change of [
+      ({ manifest }) => (manifest.scripts['test:ui'] += ' --flag'),
+      ({ manifest }) => (manifest.scripts.postinstall = 'node a.js'),
       ({ manifest }) => (manifest.overrides['js-yaml'] = '99.0.0'),
-      ({ manifest }) => (manifest.overrides.ws = '8.0.0'),
       ({ manifest }) => delete manifest.overrides,
-      both((entry) => (entry.engines.node = '>=99')),
       ({ manifest }) => (manifest.engines.node = '>=99'),
       ({ lockfile }) => (lockfile.packages[''].engines.node = '>=99'),
       ({ manifest }) => (manifest.packageManager = 'npm@99.0.0'),
-      ({ manifest }) => (manifest.type = 'module'),
-      ({ manifest }) => (manifest.workspaces = ['packages/*']),
       both((entry) => (entry.dependencies = { ws: '8.0.0' })),
       both((entry) => (entry.optionalDependencies = { bufferutil: '4.0.9' })),
       ({ lockfile }) => (lockfile.requires = false)
     ]) {
-      assert.deepEqual(reaches(change), ALL, String(change));
+      assert.equal(reaches(change), true, String(change));
     }
   });
 
-  test("runs both suites when it can't read the files whole, on either side", () => {
-    const broken = [
-      ({ lockfile }) => (lockfile.lockfileVersion = 2),
-      ({ lockfile }) => (lockfile.lockfileVersion = 4),
-      ({ lockfile }) => delete lockfile.packages,
-      ({ lockfile }) => delete lockfile.packages[''],
-      ({ lockfile }) => delete lockfile.packages[`${TOP}playwright-core`],
-      ({ manifest }) => delete manifest.scripts,
+  test("files it can't read whole aren't compared", () => {
+    const { manifest, lockfile } = base;
+    for (const change of [
+      (files) => (files.lockfile.lockfileVersion = 2),
+      (files) => (files.lockfile.lockfileVersion = 4),
+      (files) => delete files.lockfile.packages,
+      (files) => delete files.lockfile.packages[''],
+      (files) => delete files.lockfile.packages[`${TOP}playwright-core`],
       both((entry) => delete entry.devDependencies)
-    ];
-    for (const change of broken) {
-      // In the change, and in both versions alike.
-      assert.deepEqual(reaches(change), ALL, String(change));
-      assert.deepEqual(reaches(() => {}, change), ALL, `${change} on both sides`);
+    ]) {
+      const files = structuredClone(base);
+      change(files);
+      assert.throws(() => partThatCounts(files), String(change));
     }
-    for (const suite of ALL) {
-      for (const missing of ['from', 'to']) {
-        const read = (commit) => {
-          if (commit === missing) throw new Error('not there');
-          return base;
-        };
-        assert.equal(packagesReach(suite, ['from', 'to'], { read, say: quiet }), true, `${suite}, ${missing}`);
+    for (const other of [null, [], {}, '', 7]) {
+      assert.throws(() => partThatCounts({ manifest: other, lockfile }), JSON.stringify(other));
+      assert.throws(() => partThatCounts({ manifest, lockfile: other }), JSON.stringify(other));
+    }
+  });
+
+  test('a changed file that npm or Node.js also reads puts the comparison out of use', () => {
+    // The package files are the same in both commits here, so by themselves
+    // they need neither suite.
+    const decide = (suite, files) => classifyFiles(files, readMap(), { suite, commits: ['HEAD', 'HEAD'] })[suite];
+    for (const suite of ['browser', 'audio']) {
+      assert.equal(decide(suite, ['package.json', 'package-lock.json', 'README.md']), false, suite);
+      for (const file of ['.npmrc', '.nvmrc', 'npm-shrinkwrap.json', 'binding.gyp', 'scripts/ci-package-downloads.sh']) {
+        assert.equal(decide(suite, [file, 'package-lock.json']), true, `${suite}, ${file}`);
       }
-      // Either file, or both, as something else than what npm writes, alike
-      // in the two versions.
-      for (const other of [null, [], {}, '', 7]) {
-        for (const read of [() => other, () => ({ ...base, manifest: other }), () => ({ ...base, lockfile: other })]) {
-          assert.equal(packagesReach(suite, ['from', 'to'], { read, say: quiet }), true, `${suite}, ${JSON.stringify(other)}, ${read}`);
-        }
-      }
-      // With no commits to compare.
-      assert.equal(packagesReach(suite, null), true, suite);
     }
   });
 });

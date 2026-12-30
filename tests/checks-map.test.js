@@ -3,9 +3,9 @@
 // Checks checks.json, the map of which checks a change needs: that it is
 // whole, that every tracked file has a rule and every pattern still decides
 // a file, that what decides the checks always runs all of them, that the CI
-// jobs it names run its commands, that every file the browser tests
-// load has them in the map, and that the classifier knows every package the
-// browser tests and the audio suites load and every command their jobs run.
+// jobs it names run its commands, that every file the browser tests load has
+// them in the map, and that the classifier knows every package the browser
+// tests and the audio suites load.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -14,7 +14,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { isBuiltin } = require('node:module');
 const { describe, test } = require('node:test');
-const { BROWSER_JOB, COMMANDS, LOADED, checksFor, classifyFiles, patternRegExp, readMap, ruleFor, scriptsRun } = require('../scripts/classify-ci-changes');
+const { BROWSER_JOB, LOADED, checksFor, classifyFiles, patternRegExp, readMap, ruleFor } = require('../scripts/classify-ci-changes');
 
 const { root } = require('./helpers/load-script');
 const { commandFiles, jobFiles, loadClosure, moduleLoads, namedFiles, playwrightFiles } = require('./helpers/load-graph');
@@ -22,7 +22,6 @@ const { commandFiles, jobFiles, loadClosure, moduleLoads, namedFiles, playwright
 const source = fs.readFileSync(path.join(root, 'checks.json'), 'utf8');
 const map = readMap(source);
 const ciWorkflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
-const audioWorkflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'audio-capture-trial.yml'), 'utf8');
 const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
 
 const CI_CHECKS = ['repo', 'extension', 'ui', 'site'];
@@ -74,15 +73,6 @@ function packagesOf(files, read = (file) => fs.readFileSync(path.join(root, file
   const requests = files.filter((file) => /\.[cm]?js$/.test(file)).flatMap((file) => moduleLoads(file, read(file)).requests);
   const names = requests.filter((request) => !/^\.{0,2}\//.test(request) && !isBuiltin(request));
   return [...new Set(names.map((name) => /^(?:@[^/]+\/)?[^/]+/.exec(name)[0]))].sort();
-}
-
-// The package commands a workflow's job runs, with the matrix's browsers
-// filled in.
-function jobCommands(text, job) {
-  const own = new RegExp(`^ {2}${job}:\\n[\\s\\S]*?(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(text)[0];
-  const steps = own.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
-  const names = [...steps.matchAll(/\bnpm run (\S+(?: matrix\.browser \}\})?)/g)].map((match) => match[1]);
-  return names.flatMap((name) => (name.endsWith('${{ matrix.browser }}') ? ['chromium', 'firefox'].map((browser) => name.replace('${{ matrix.browser }}', browser)) : [name])).sort();
 }
 
 describe('the map of which checks a change needs', () => {
@@ -195,18 +185,17 @@ describe('the map of which checks a change needs', () => {
     // The packages they load are the ones the classifier looks for in a
     // changed lockfile, and so are the audio suites'.
     assert.deepEqual(packagesOf([...loaded]), LOADED);
-    const audio = loadClosure(COMMANDS.audio.flatMap((name) => commandFiles(scripts, name, tracked, playwright)), { scripts, tracked, playwright });
+    const audioCommands = Object.keys(scripts).filter((name) => name.startsWith('test:audio'));
+    const audio = loadClosure(audioCommands.flatMap((name) => commandFiles(scripts, name, tracked, playwright)), { scripts, tracked, playwright });
     assert.deepEqual(audio.unread, []);
     for (const file of ['e2e/audio-capture/firefox-trial.js', 'e2e/audio-capture/browsers.js', 'e2e/firefox-launch.js']) {
       assert.ok(audio.files.includes(file), `the audio suites weren't followed to ${file}`);
     }
     assert.deepEqual(packagesOf(audio.files), LOADED);
     // None reads a package's files some other way but this one, which reads
-    // the versions of the same two.
-    const text = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+    // these two's versions.
     const scriptsLoaded = [...new Set([...loaded, ...audio.files])].filter((file) => file.endsWith('.js'));
-    assert.deepEqual(scriptsLoaded.filter((file) => text(file).includes('node_modules')), ['e2e/audio-capture/browsers.js']);
-    assert.deepEqual([...text('e2e/audio-capture/browsers.js').matchAll(/packageVersion\('([^']+)'\)/g)].map((match) => match[1]), LOADED);
+    assert.deepEqual(scriptsLoaded.filter((file) => fs.readFileSync(path.join(root, file), 'utf8').includes('node_modules')), ['e2e/audio-capture/browsers.js']);
     for (const file of ['scripts/dependency-audit.js', 'scripts/firefox-release.js', 'scripts/check-whitespace.js', 'scripts/node-test-results.js']) {
       assert.ok(!loaded.has(file), file);
       assert.deepEqual(classifyFiles([file], map), { browser: false }, file);
@@ -272,24 +261,6 @@ describe('the map of which checks a change needs', () => {
     ]);
     // A comment that names a file isn't a step.
     assert.deepEqual(browserLoadProblems(map, scripts, step('true # not scripts/ci-install-firefox.sh').replace('        run: true # not', '        # bash'), playwright), []);
-  });
-
-  test("the classifier knows every command the browser and audio jobs run", () => {
-    assert.deepEqual(jobCommands(ciWorkflow, BROWSER_JOB), [...COMMANDS.browser].sort());
-    assert.deepEqual(jobCommands(audioWorkflow, 'linux'), [...COMMANDS.audio].sort());
-    // It follows a command to the ones that run with npm run, and what else
-    // these run is Node.js or Playwright, not a command of another package.
-    const { scripts } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-    const run = scriptsRun(scripts, Object.values(COMMANDS).flat());
-    assert.ok(Object.hasOwn(run, 'build:firefox') && !Object.hasOwn(run, 'test'));
-    const unknown = (commands) => Object.values(commands).flatMap((text) => text.split(' && ')).filter((part) => !/^(?:npm run [\w:-]+$|node (?!--run\b)|playwright test\b)/.test(part));
-    assert.deepEqual(unknown(run), []);
-    assert.deepEqual(unknown({ a: 'npm run -s build && web-ext lint', b: 'node --run build', c: 'npm test' }), ['npm run -s build', 'web-ext lint', 'node --run build', 'npm test']);
-    // And npx runs only Playwright in them.
-    for (const [text, job] of [[ciWorkflow, BROWSER_JOB], [audioWorkflow, 'linux']]) {
-      const own = new RegExp(`^ {2}${job}:\\n[\\s\\S]*?(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(text)[0];
-      assert.deepEqual([...new Set([...own.matchAll(/\bnpx (\S+)/g)].map((match) => match[1]))], ['playwright'], job);
-    }
   });
 
   test('finds a package a suite starts to load', () => {

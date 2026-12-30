@@ -190,7 +190,7 @@
       "needs": ["repo", "extension", "ui", "site", "audio-hosted", "dependency-audit"]
     },
     {
-      "about": "Dependencies and the package commands. CI looks inside: a pull request skips the browser tests, the hosted audio suites or both when nothing they load or run changed (scripts/classify-ci-changes.js), and runs them when it can't tell.",
+      "about": "Dependencies and the package commands. They can change any test's result. CI looks inside, though: a pull request that only updates tools the browser tests and the hosted audio suites never load skips both (scripts/classify-ci-changes.js).",
       "paths": ["package-lock.json", "package.json"],
       "needs": ["repo", "extension", "ui", "site", "audio-hosted", "dependency-audit"]
     },
