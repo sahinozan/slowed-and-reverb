@@ -2259,7 +2259,15 @@ describe('content script audio processing', () => {
           await play(harness);
           isFree(harness, 1);
           assert.equal(context.state, answer === NEVER ? 'suspended' : 'running');
-          assert.equal(harness.bridgeTimer() === undefined, answer !== NEVER);
+          // Asked for until it runs, whatever kept it from running before.
+          if (answer === NEVER) {
+            pause(harness);
+            context.held = null;
+            await harness.letTimePass(4000);
+            assert.equal(context.state, 'running');
+          }
+          await harness.letTimePass(300);
+          assert.equal(harness.bridgeTimer(), undefined);
         });
       }
     }

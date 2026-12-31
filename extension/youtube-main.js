@@ -1202,7 +1202,7 @@
       if (bridgeAnswers()) return;
 
       // The rule goes on until the context runs, and leaves it running.
-      if (!SLEEPS || audioContext?.state !== 'suspended') {
+      if (FIREFOX ? !asleep : !SLEEPS || audioContext?.state !== 'suspended') {
         window.clearInterval(bridgeCheckTimer);
         bridgeCheckTimer = null;
       }
@@ -1211,7 +1211,8 @@
         processMediaElements();
       }
       bridgeConnected = false;
-      // No player may stay held by an engine nobody looks after.
+      // No player may stay held by an engine nobody looks after, so the context
+      // is asked for with no song too, until it runs.
       if (FIREFOX && asleep) wake();
     }, BRIDGE_CHECK_MS);
   }

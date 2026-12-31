@@ -172,7 +172,7 @@ defineSleep('a song after a long pause, with a slow sound output', SLOW_MS, ({ b
     await browser.useExtension(copy('control', {
       file: 'youtube-main.js',
       find: 'if (holdPlayers()) sleep();',
-      replace: 'sleep();',
+      replace: 'if (true) sleep();',
       label: 'no hold'
     }));
     const song = await playingSong();
