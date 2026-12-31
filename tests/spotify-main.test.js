@@ -1723,6 +1723,7 @@ describe('Spotify main-world audio engine', () => {
         assert.equal(realSpeed(harness), 0);
         load(harness);
         loaded(harness);
+        assert.equal(realSpeed(harness), 0);
         await settle(0);
         isHeld(harness, SPEED);
         const openNow = open ?? openLater(harness);
@@ -1734,15 +1735,30 @@ describe('Spotify main-world audio engine', () => {
       });
     }
 
-    test('gives a song loaded just as the output opens its speed all the same', async () => {
-      const { harness, open } = await waitingInFirefox();
-      load(harness);
-      await open();
-      loaded(harness);
-      play(harness);
+    // With the effect off and its own pitch correction back, a player is
+    // Spotify's alone: a podcast.
+    async function podcast(harness, speed = 1.5) {
+      harness.apply(false);
+      harness.media.playbackRate = speed;
       await settle(0);
-      isFree(harness, SPEED);
-    });
+      assert.equal(harness.media.preservesPitch, true);
+    }
+
+    for (const [title, prepare, speed] of [
+      ['song', () => {}, SPEED],
+      ['podcast', podcast, 1]
+    ]) {
+      test(`gives a ${title} loaded just as the output opens its speed all the same`, async () => {
+        const { harness, open } = await waitingInFirefox();
+        await prepare(harness);
+        load(harness);
+        await open();
+        loaded(harness);
+        play(harness);
+        await settle(0);
+        isFree(harness, speed);
+      });
+    }
 
     test('keeps the song through a pause and another start while it waits', async () => {
       const { harness, open } = await waitingInFirefox();
@@ -1788,18 +1804,19 @@ describe('Spotify main-world audio engine', () => {
       isHeld(harness, 0.6);
       harness.apply(false);
       isHeld(harness, 1);
-      // A podcast.
-      harness.media.playbackRate = 1.5;
+      await podcast(harness);
       isHeld(harness, 1.5);
-      setPlayer(harness, { paused: false }, 'play');
-      await harness.letTimePass(300);
+      // Or another extension, which works outside the page.
+      setFromOutside(harness, 1.25);
       await settle(0);
-      isFree(harness, 1.5);
+      isHeld(harness, 1.25);
+      setPlayer(harness, { paused: false }, 'play');
+      await settle(0);
+      isFree(harness, 1.25);
       assert.equal(harness.media.preservesPitch, true);
     });
 
-    // Other extensions work outside the page, past what the page is told.
-    test('holds against a speed from another extension, and gives a song that is put back to 0 its speed', async () => {
+    test('holds a song against another extension, and gives it its speed again when that puts back a 0', async () => {
       const { harness, open } = await waitingInFirefox();
       const read = realSpeed(harness);
       setFromOutside(harness, 1.5);
@@ -1813,10 +1830,16 @@ describe('Spotify main-world audio engine', () => {
 
     test('keeps the context running when speed 0 is not let through', async () => {
       const harness = await playingHarness({ userAgent: FIREFOX_USER_AGENT, slowest: 0.1 });
+      await podcast(harness);
       pause(harness);
+      let changes = 0;
+      harness.media.addEventListener('ratechange', () => changes++);
       await harness.letTimePass(2 * OVER_FIVE_MINUTES);
+      await settle(0);
       assert.deepEqual(harness.context.asked, []);
-      isFree(harness, SPEED);
+      isFree(harness, 1.5);
+      // Tried again only every five minutes: held and given back each time.
+      assert.ok(changes <= 4, String(changes));
     });
 
     // Whatever else keeps the context from running there, songs play on.
@@ -1829,6 +1852,10 @@ describe('Spotify main-world audio engine', () => {
       await harness.letTimePass(OVER_FIVE_MINUTES);
       isFree(harness, SPEED);
       assert.deepEqual(harness.context.asked, []);
+      // Nor does the engine wait for it once the extension is gone.
+      harness.window.document.addEventListener('SLOWED_REVERB_SPOTIFY_CHECK', (event) => event.stopImmediatePropagation(), true);
+      await harness.letTimePass(300);
+      assert.equal(harness.checks(), 0);
     });
   });
 });
