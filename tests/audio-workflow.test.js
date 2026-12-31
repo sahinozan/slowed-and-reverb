@@ -186,7 +186,7 @@ function covered(file) {
 
 // Every local module reached from the suites' entry points.
 function suiteModules() {
-  const entries = ['chromium-regression.js', 'firefox-regression.js', 'firefox-sleep.js', 'chromium-trial.js', 'firefox-trial.js'];
+  const entries = ['chromium-regression.js', 'firefox-regression.js', 'chromium-trial.js', 'firefox-trial.js'];
   const seen = new Set();
   const visit = (file) => {
     if (seen.has(file)) return;

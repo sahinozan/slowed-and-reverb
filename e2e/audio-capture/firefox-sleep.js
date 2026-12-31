@@ -1,7 +1,8 @@
 'use strict';
 
 // A song after a long pause, in the installed Firefox: the part of
-// npm run test:audio:firefox that records nothing. The YouTube engine lets
+// npm run test:audio:firefox that records nothing (firefox-regression.js
+// loads it, and it also runs by itself with node --test). The YouTube engine lets
 // its audio context sleep then, and holds the player until the sound output
 // is open again (hold in extension/youtube-main.js), so that the song loses
 // nothing and never stands still for good. The unit tests say when, with a

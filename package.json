@@ -24,7 +24,7 @@
     "store:assets": "node scripts/render-store-assets.js",
     "test": "node --test --test-concurrency=8",
     "test:audio:chromium": "npm run build:chromium && node --test --test-concurrency=1 e2e/audio-capture/chromium-regression.js",
-    "test:audio:firefox": "npm run build:firefox && node --test --test-concurrency=1 e2e/audio-capture/firefox-regression.js e2e/audio-capture/firefox-sleep.js",
+    "test:audio:firefox": "npm run build:firefox && node --test --test-concurrency=1 e2e/audio-capture/firefox-regression.js",
     "test:audio-trial:chromium": "npm run build:chromium && node --test --test-concurrency=1 e2e/audio-capture/chromium-trial.js",
     "test:audio-trial:firefox": "npm run build:firefox && node --test --test-concurrency=1 e2e/audio-capture/firefox-trial.js",
     "test:e2e": "npm run build:chromium && playwright test",
