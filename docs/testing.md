@@ -96,13 +96,19 @@ to the popup's frame in CSS still needs a look in Firefox.
 ### The website
 
 It serves `site/` as Cloudflare does and checks, on a desktop and two phone
-widths (the smaller is 320px), that the demo plays and pauses, that the popup and the page's speed
+widths (the smaller is 320px), that the demo plays, pauses and loops, that
+Chromium starts it before the whole song has arrived, but not on a connection
+too slow for it, and downloads the whole song first, as Firefox does, if that
+fails, that the popup and the page's speed
 fader drive it both ways, that the popup's theme colors the page and the next
 one, that the embedded popup is sized to fit and keeps the room the page
 reserved for it, that no page is wider than the window, and that no page
 requests anything from another site, WebSockets included, or reports an error.
-The browsers are muted, so this checks that the song's clock moves, not how it
-sounds.
+It also checks that the browser turns the cassette's reels without the page
+asking for a frame, that the song plays where it can't turn them, and that the
+demo's audio context is suspended a minute after a pause and plays on from
+there, also from the keyboard. The browsers are muted, so this checks that the
+song's clock moves, not how it sounds.
 
 Each playing test attaches `demo-playback.json`: each step the demo took to
 play (fetching and decoding the song, resuming the audio context, starting the
@@ -155,10 +161,9 @@ only with one. On Linux that is a PulseAudio or PipeWire sink; CI's Ubuntu
 jobs start a PulseAudio null sink.
 
 GitHub's Windows runners have no sound device, so CI's Windows job sets
-`SLOWED_REVERB_UI_FIREFOX_PLAYBACK=omit` and the two tests tagged `@playback`
-(the demo playing, and its control for the popup's choices not reaching the
-demo) run there in Chromium only; every other website test runs in both
-engines on both systems.
+`SLOWED_REVERB_UI_FIREFOX_PLAYBACK=omit` and the tests tagged `@playback`
+(those in which Firefox plays the demo) run there in Chromium only; every other
+website test runs in both engines on both systems.
 
 ## What stays manual
 
