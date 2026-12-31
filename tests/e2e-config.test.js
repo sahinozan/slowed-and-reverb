@@ -12,6 +12,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 
+const { LIMITER_STAGE_FILES } = require('../e2e/limiter-stage');
 const { root } = require('./helpers/load-script');
 
 const cli = require.resolve('@playwright/test/cli');
@@ -74,8 +75,7 @@ describe('Playwright configurations', () => {
   test('npm run test:ui runs the popup layout, website and limiter tests in both engines', () => {
     const { projects, tests } = listed('playwright.ui.config.js');
     const files = [...new Set(tests.map(({ file }) => path.basename(file)))].sort();
-    // The limiter has two tests for each of the three files that carry it.
-    const least = { 'limiter.spec.js': 6, 'popup-layout.spec.js': 10, 'site.spec.js': 10 };
+    const least = { 'limiter.spec.js': 3, 'popup-layout.spec.js': 10, 'site.spec.js': 10 };
 
     assert.deepEqual(projects, ['chromium', 'firefox']);
     assert.deepEqual(files, Object.keys(least));
@@ -85,6 +85,11 @@ describe('Playwright configurations', () => {
           count(tests, (run) => run.project === project && path.basename(run.file) === file) >= least[file],
           `${project} runs ${file}`
         );
+      }
+      // The limiter's tests name every file whose limiter they measure.
+      for (const file of LIMITER_STAGE_FILES) {
+        const measured = count(tests, (run) => run.project === project && run.title.includes(file));
+        assert.ok(measured >= 3, `${project} runs ${measured} limiter tests for ${file}`);
       }
     }
 

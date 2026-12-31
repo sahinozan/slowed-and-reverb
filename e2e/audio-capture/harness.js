@@ -349,7 +349,7 @@ function toneList(expect) {
 function saveWindows(dir, name, windows, expect, extra = {}) {
   fs.mkdirSync(dir, { recursive: true });
   return windows.map(({ measurement, read, start, end, sinkInputs }, index) => {
-    const problems = captureProblems(measurement, expect);
+    const problems = captureProblems(measurement, expect, read);
     const file = `${name}-w${index + 1}`;
     if (read) {
       const [left, right] = decodeChannels(read);

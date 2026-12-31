@@ -6,13 +6,17 @@
 // GitHub's rules for which steps run after a failure, that each job runs
 // its browser's suite and then its trial, that the weekly runs ask for the
 // Firefox releases BASELINE.md needs, that the workflow runs for a change to
-// any file the audio suites load, that its paths are the ones checks.json
+// any file the audio suites load, that the suites are skipped only for a
+// draft or when the job that classifies the change passed and says they
+// aren't needed (tests/ci-workflow.test.js runs that job's script), that the
+// workflow's paths are the ones checks.json
 // gives the hosted audio suites, and that the suites never open the popup,
 // which is why the map leaves the popup's files out of them.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { describe, test } = require('node:test');
 const { checksFor, patternRegExp, readMap, ruleFor } = require('../scripts/classify-ci-changes');
 
@@ -255,6 +259,19 @@ function popupLoads(sources) {
   ];
 }
 
+// Whether a job runs, from its own condition, which is close enough to
+// JavaScript to be read as it. `classify` is how the classification ended
+// and `audio` what it gave.
+function runsJob(name, { event, draft, classify = 'success', audio = '', canceled = false }) {
+  const conditions = [...jobText(name).matchAll(/^ {4}if: \$\{\{ (.*) \}\}$/gm)];
+  assert.equal(conditions.length, 1, `${name} has no condition this can read`);
+  return vm.runInNewContext(conditions[0][1], {
+    github: { event_name: event, event: event === 'pull_request' ? { pull_request: { draft } } : {} },
+    needs: { classify: { result: classify, outputs: { audio } } },
+    cancelled: () => canceled
+  });
+}
+
 const job = jobText('linux');
 const SETUP = { chromium: 24, firefox: 14 };
 
@@ -403,8 +420,9 @@ describe('the audio workflow', () => {
   test('runs for a change to any file the audio suites load or the workflow runs', () => {
     const seen = new Set(suiteModules());
     assert.ok(seen.has('e2e/firefox-launch.js'));
-    // And every script a step runs.
-    const scripts = [...workflow.matchAll(/\b(scripts\/[\w.-]+\.(?:js|sh))\b/g)].map((match) => match[1]);
+    // And every script a step of the suites' job runs. The classification's
+    // come from the base commit, so a change to them can't change this run.
+    const scripts = [...job.matchAll(/\b(scripts\/[\w.-]+\.(?:js|sh))\b/g)].map((match) => match[1]);
     assert.ok(scripts.includes('scripts/firefox-release.js'));
     // And every script the suites' own commands run first, such as the
     // build of the copy they load.
@@ -419,14 +437,37 @@ describe('the audio workflow', () => {
     );
   });
 
-  test('waits for a draft to be marked ready, and for nothing else', () => {
+  test('waits for a draft to be marked ready', () => {
     // Without ready_for_review among the events, a draft marked ready with
     // no new commit would never get its runs.
     assert.ok(workflow.includes(`  pull_request:\n    ${TYPES}\n`));
-    assert.deepEqual(
-      [...workflow.matchAll(/^ {4}if: (.*)$/gm)].map((match) => match[1]),
-      ["${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}"]
-    );
+    for (const name of ['classify', 'linux']) {
+      assert.equal(runsJob(name, { event: 'pull_request', draft: true, classify: 'skipped' }), false, name);
+      assert.equal(runsJob(name, { event: 'pull_request', draft: false }), true, name);
+    }
+  });
+
+  test('skips the suites only when the classification passed and says they aren\'t needed', () => {
+    assert.match(job, /^ {4}needs: classify$/m);
+    assert.match(jobText('classify'), /^ {6}audio: \$\{\{ steps\.audio-changes\.outputs\.audio \}\}$/m);
+    const suites = (values) => runsJob('linux', { event: 'pull_request', draft: false, ...values });
+    assert.equal(suites({ classify: 'success', audio: 'false' }), false);
+    assert.equal(suites({ classify: 'success', audio: 'true' }), true);
+    // One that failed, ran out of time, didn't run or gave no answer isn't
+    // "nothing to run", whatever it had written by then.
+    for (const classify of ['failure', 'cancelled', 'skipped']) {
+      for (const audio of ['', 'true', 'false']) assert.equal(suites({ classify, audio }), true, `${classify}, ${audio}`);
+    }
+    for (const audio of ['', 'no', 'FALSE ']) assert.equal(suites({ classify: 'success', audio }), true, audio);
+    // A canceled run, such as one a new commit replaced, starts nothing.
+    assert.equal(suites({ classify: 'cancelled', canceled: true }), false);
+  });
+
+  test('runs started by hand or by the schedule always run the suites, and classify nothing', () => {
+    for (const event of ['workflow_dispatch', 'schedule']) {
+      assert.equal(runsJob('classify', { event }), false, event);
+      assert.equal(runsJob('linux', { event, classify: 'skipped' }), true, event);
+    }
   });
 
   test('its paths are the ones the map gives the hosted audio suites', () => {

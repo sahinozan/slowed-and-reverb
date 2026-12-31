@@ -19,8 +19,8 @@ const relative = (file) => path.relative(root, file).split(path.sep).join('/');
 const inRepository = (file) => !file.startsWith('../') && !file.startsWith('node_modules/') && !path.isAbsolute(file);
 
 // The environments a Playwright configuration is read in: on this machine,
-// and as CI's two browser jobs set it. A configuration may run other tests
-// or setup files in one than in another.
+// and as CI's browser job sets it on each system. A configuration may run
+// other tests or setup files in one than in another.
 const ENVIRONMENTS = [
   { CI: '' },
   { CI: 'true', SLOWED_REVERB_UI_FIREFOX_PLAYBACK: 'run' },

@@ -1,7 +1,8 @@
 'use strict';
 
-// Runs the classification and gate scripts from .github/workflows/ci.yml with
-// bash, the way GitHub Actions does, in throwaway Git repositories.
+// Runs the classification and gate scripts from .github/workflows/ci.yml, and
+// the audio workflow's own classification, with bash, the way GitHub Actions
+// does, in throwaway Git repositories.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -9,12 +10,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
-const { POLICY_VERSION } = require('../scripts/classify-ci-changes');
+const { BROWSER_JOB, POLICY_VERSION, readMap } = require('../scripts/classify-ci-changes');
+const uiConfig = require('../playwright.ui.config');
 
 const { gitFixtureEnv } = require('./helpers/git-fixture');
 const { root } = require('./helpers/load-script');
 
 const workflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'ci.yml'), 'utf8');
+const audioWorkflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'audio-capture-trial.yml'), 'utf8');
 const CLASSIFIER = 'scripts/classify-ci-changes.js';
 const MAP = 'checks.json';
 
@@ -25,9 +28,32 @@ function jobText(name) {
   return match[0];
 }
 
+// The text of each of a job's steps.
+const jobSteps = (job) => job.split(/\n(?= {6}- name: )/).slice(1);
+
+// The commands checks.json gives the browser job, with test:ui once for each
+// browser its configuration has.
+function browserCommands(browsers) {
+  const commands = Object.values(readMap().checks).filter((check) => check.job === BROWSER_JOB).flatMap((check) => check.run);
+  return [...new Set(commands)]
+    .flatMap((command) => (command === 'npm run test:ui' ? browsers.map((name) => `${command} -- --project=${name}`) : command))
+    .sort();
+}
+
+// The test commands the browser job runs on each system, one entry for each
+// time a part runs it. A step whose condition isn't one part's runs in all.
+function partCommands(job) {
+  const steps = jobSteps(job).flatMap((step) => {
+    const command = /^ {8}run: (npm run test:.*)$/m.exec(step)?.[1];
+    return command ? { command, part: /^ {8}if: matrix\.part == '([\w-]+)'$/m.exec(step)?.[1] } : [];
+  });
+  const parts = /^ {8}part: \[(.*)\]$/m.exec(job)?.[1].split(', ') ?? [];
+  return parts.flatMap((part) => steps.filter((step) => (step.part ?? part) === part).map((step) => step.command)).sort();
+}
+
 // The run: | block of the step with this id, without its indentation.
-function stepScript(id) {
-  const lines = workflow.split('\n');
+function stepScript(id, text = workflow) {
+  const lines = text.split('\n');
   const idLine = lines.findIndex((line) => line.trim() === `id: ${id}`);
   assert.notEqual(idLine, -1, `no step with id ${id}`);
   const runLine = lines.findIndex((line, index) => index > idLine && /^\s+run: \|$/.test(line));
@@ -49,11 +75,11 @@ function temporary(t) {
 }
 
 // Like GitHub's bash steps: bash --noprofile --norc -eo pipefail <file>.
-function runStep(t, id, { cwd, env }) {
+function runStep(t, id, { cwd, env, text }) {
   const dir = temporary(t);
   const script = path.join(dir, 'step.sh');
   const output = path.join(dir, 'output');
-  fs.writeFileSync(script, stepScript(id));
+  fs.writeFileSync(script, stepScript(id, text));
   fs.writeFileSync(output, '');
   fs.mkdirSync(path.join(dir, 'runner-temp'));
   const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', script], {
@@ -84,12 +110,15 @@ process.stdout.write('full=false\\nbrowser=false\\n');
 `;
 const lenientClassifier = `'use strict';
 if (process.argv[2] === '--policy-version') process.stdout.write('${POLICY_VERSION}\\n');
-else process.stdout.write('browser=false\\n');
+else process.stdout.write(process.argv[2] + '=false\\n');
 `;
 
 // A map by which nothing needs the browser tests.
 const lenientMap = JSON.stringify({
-  checks: { repo: { by: 'ci', job: 'repository-checks', run: ['npm run check'], about: 'Every change.' } },
+  checks: {
+    repo: { by: 'ci', job: 'repository-checks', run: ['npm run check'], about: 'Every change.' },
+    'audio-hosted': { by: 'workflow', workflow: '.github/workflows/audio-capture-trial.yml', about: 'The audio suites.' }
+  },
   rules: [{ about: 'Everything.', paths: ['**'], needs: ['repo'] }]
 });
 
@@ -118,6 +147,16 @@ function repository(
     },
     pullRequest(base, head) {
       return repo.classify({ EVENT_NAME: 'pull_request', BASE_SHA: base, HEAD_SHA: head });
+    },
+    // The audio workflow's step for the same pull request.
+    audio(base, head) {
+      return runStep(t, 'audio-changes', { cwd: dir, env: { BASE_SHA: base, HEAD_SHA: head }, text: audioWorkflow });
+    },
+    // The repository's own package files with a change to one lockfile entry.
+    updatePackage(name, version) {
+      const lockfile = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+      lockfile.packages[`node_modules/${name}`].version = version;
+      repo.write('package-lock.json', JSON.stringify(lockfile));
     }
   };
   git('init', '--quiet', '--initial-branch=main');
@@ -127,6 +166,7 @@ function repository(
   repo.write('extension/runtime.js', 'console.log("the audio engine");\n'.repeat(20));
   repo.write('README.md', '# Readme\n');
   repo.write('site/index.html', '<p>Site</p>\n');
+  for (const file of ['package.json', 'package-lock.json']) repo.write(file, fs.readFileSync(path.join(root, file), 'utf8'));
   if (classifier !== null) repo.write(CLASSIFIER, classifier);
   if (map !== null) repo.write(MAP, map);
   repo.base = repo.commit('Base');
@@ -153,37 +193,63 @@ describe('CI workflow structure', () => {
     assert.match(gate, /REPOSITORY_RESULT: \$\{\{ needs\.repository-checks\.result \}\}/);
   });
 
-  test('the browser job runs the extension, Firefox, popup layout and website tests', () => {
+  // Each part of the job has a runner of its own on each system, so a command
+  // no part runs would go unnoticed: every part would still pass.
+  test('the parts of the browser job run each of its commands once on each system, and test:ui once in each browser', () => {
     const job = jobText('browser-smoke');
-    for (const command of ['npm run test:e2e', 'npm run test:firefox', 'npm run test:ui']) {
-      assert.match(job, new RegExp(`^ {8}run: ${command}$`, 'm'), command);
+    const expected = browserCommands(uiConfig.projects.map(({ name }) => name));
+    assert.deepEqual(partCommands(job), expected);
+    assert.doesNotMatch(job, /^ {8}exclude:/m);
+    // A command that failed has to fail its part, and so the job.
+    assert.doesNotMatch(job, /^ {4}continue-on-error:/m);
+    for (const step of jobSteps(job).filter((text) => text.includes('npm run test:'))) assert.doesNotMatch(step, /continue-on-error/);
+
+    // A part, a command or a browser left out is found, and so is a command
+    // that runs in the wrong part, in every part or in one that isn't there.
+    const [, parts] = /^ {8}part: \[(.*)\]$/m.exec(job);
+    const conditions = [...new Set(job.match(/^ {8}if: matrix\.part == '[\w-]+'\n(?= {8}(?:env:\n.*\n {8})?run: npm run test:)/gm))];
+    assert.equal(conditions.length, parts.split(', ').length);
+    const broken = [
+      ...parts.split(', ').map((part) => [`[${parts}]`, `[${parts.split(', ').filter((other) => other !== part).join(', ')}]`]),
+      ...expected.map((command) => [`        run: ${command}\n`, '        run: true\n']),
+      ['--project=firefox', '--project=chromium'],
+      ['npm run test:ui -- --project=chromium', 'npm run test:ui'],
+      ...conditions.flatMap((condition) => [
+        [condition, ''],
+        [condition, "        if: matrix.part == 'pages'\n"]
+      ])
+    ];
+    for (const [from, to] of broken) {
+      const changed = job.replace(from, to);
+      assert.notEqual(changed, job, from);
+      assert.notDeepEqual(partCommands(changed), expected, `${from} → ${to}`);
     }
+    assert.notDeepEqual(partCommands(job), browserCommands(['chromium', 'firefox', 'webkit']));
   });
 
-  // Firefox plays the website's demo only through a sound device: the Ubuntu
-  // job must start one before the website tests and run the playing tests in
-  // both engines; only Windows, which has none, may leave them out of Gecko.
+  // Firefox plays the website's demo only through a sound device: on Ubuntu
+  // its part must start one before the website tests and run the playing
+  // tests; only Windows, which has none, may leave them out of Gecko.
   test("the browser job plays the website's demo in Firefox on Ubuntu, through a null sink", () => {
     const job = jobText('browser-smoke');
     assert.match(job, / {8}include:\n {10}- os: ubuntu-latest\n {12}firefox-playback: run\n {10}- os: windows-latest\n {12}firefox-playback: omit\n/);
     assert.equal(job.match(/firefox-playback: /g).length, 2);
 
-    const steps = job.split(/\n(?= {6}- name: )/);
+    const steps = jobSteps(job);
     const index = (pattern) => {
       const found = steps.findIndex((step) => pattern.test(step));
       assert.notEqual(found, -1, String(pattern));
       return found;
     };
     const sink = steps[index(/- name: Start a PulseAudio null sink/)];
-    assert.match(sink, /^ {8}if: runner\.os == 'Linux'$/m);
+    assert.match(sink, /^ {8}if: runner\.os == 'Linux' && matrix\.part == 'pages-firefox'$/m);
     assert.match(sink, /^ {8}timeout-minutes: \d+$/m);
     assert.match(sink, /pactl load-module module-null-sink sink_name=site_demo/);
     assert.match(sink, /pactl set-default-sink site_demo/);
-    const ui = steps[index(/run: npm run test:ui$/m)];
+    const ui = steps[index(/run: npm run test:ui -- --project=firefox$/m)];
     assert.match(ui, /^ {10}SLOWED_REVERB_UI_FIREFOX_PLAYBACK: \$\{\{ matrix\.firefox-playback \}\}$/m);
-    assert.doesNotMatch(ui, /^ {8}if:/m);
-    assert.ok(index(/run: npm run test:firefox$/m) < index(/Start a PulseAudio null sink/));
-    assert.ok(index(/Start a PulseAudio null sink/) < index(/run: npm run test:ui$/m));
+    assert.match(ui, /^ {8}if: matrix\.part == 'pages-firefox'$/m);
+    assert.ok(index(/Start a PulseAudio null sink/) < index(/run: npm run test:ui -- --project=firefox$/m));
     assert.equal(workflow.match(/SLOWED_REVERB_UI_FIREFOX_PLAYBACK/g).length, 1);
   });
 
@@ -193,14 +259,13 @@ describe('CI workflow structure', () => {
   test("the browser job takes Ubuntu's packages from Ubuntu's archive before installing any", () => {
     // The first step that uses APT, read from its lines that aren't comments:
     // apt-get itself, or Playwright installing the browser's libraries.
-    const steps = (job) => job.split(/\n(?= {6}- name: )/);
     const usesApt = (step) =>
       step
         .split('\n')
         .filter((line) => !/^\s*#/.test(line))
         .some((line) => /\bapt-get\b|playwright install(?:-deps| [^\n]*--with-deps)/.test(line));
     const order = (job) => {
-      const all = steps(job);
+      const all = jobSteps(job);
       return {
         archive: all.findIndex((step) => /^ {8}run: bash scripts\/ci-package-downloads\.sh$/m.test(step)),
         apt: all.findIndex(usesApt),
@@ -230,10 +295,13 @@ describe('CI workflow structure', () => {
     assert.doesNotMatch(workflow, /secrets\./);
     assert.doesNotMatch(workflow, /pull_request_target/);
     for (const id of ['changes', 'gate']) assert.doesNotMatch(stepScript(id), /\$\{\{/, id);
+    assert.doesNotMatch(stepScript('audio-changes', audioWorkflow), /\$\{\{/);
   });
 
   test('asks for the policy version the classifier answers', () => {
-    assert.match(stepScript('changes'), new RegExp(`\\[\\[ "\\$version" != ${POLICY_VERSION} \\]\\]`));
+    const asked = new RegExp(`\\[\\[ "\\$version" != ${POLICY_VERSION} \\]\\]`);
+    assert.match(stepScript('changes'), asked);
+    assert.match(stepScript('audio-changes', audioWorkflow), asked);
   });
 });
 
@@ -316,7 +384,7 @@ describe('CI classification step', () => {
     const head = repo.commit('Tampered classifier');
 
     // Run as the head would, the classifier skips the browser tests.
-    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER)], {
+    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER), 'browser', repo.base, head], {
       input: 'extension/runtime.js\0',
       encoding: 'utf8'
     });
@@ -346,7 +414,7 @@ describe('CI classification step', () => {
 
     // Run as the head would, with its own map, the classifier skips the
     // browser tests.
-    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER)], {
+    const headDecision = spawnSync(process.execPath, [path.join(repo.dir, CLASSIFIER), 'browser', repo.base, head], {
       input: `extension/runtime.js\0${MAP}\0`,
       encoding: 'utf8'
     });
@@ -471,6 +539,13 @@ else ${body}
       assert.deepEqual(push(before, head).outputs, { policy: 'base', browser: 'true' }, file);
       before = head;
     }
+    // Also a lockfile's change its pull request didn't need them for.
+    repo.updatePackage('eslint', '1.0.0');
+    before = repo.commit('A lockfile that reads');
+    repo.updatePackage('eslint', '99.0.0');
+    const tool = repo.commit('Update a tool');
+    assert.deepEqual(repo.pullRequest(before, tool).outputs, { policy: 'base', browser: 'false' });
+    assert.deepEqual(push(before, tool).outputs, { policy: 'base', browser: 'true' });
 
     // Without a policy to read, a push still runs everything.
     const bare = repository(t, { classifier: null });
@@ -489,6 +564,113 @@ else ${body}
     const other = repo.classify({ EVENT_NAME: 'schedule', HEAD_SHA: repo.base });
     assert.notEqual(other.status, 0);
     assert.deepEqual(other.outputs, {});
+  });
+});
+
+describe('a pull request that changes the package files', () => {
+  // What CI and the audio workflow each decide.
+  const decide = (repo, base, head) => {
+    const [ci, audio] = [repo.pullRequest(base, head), repo.audio(base, head)];
+    assert.equal(ci.status, 0, ci.log);
+    assert.equal(audio.status, 0, audio.log);
+    return { ...ci.outputs, ...audio.outputs, log: ci.log + audio.log };
+  };
+  const decided = (repo, base, head, expected) => {
+    const { log, ...outputs } = decide(repo, base, head);
+    assert.deepEqual(outputs, { policy: 'base', ...expected }, log);
+    return log;
+  };
+  const NEITHER = { browser: 'false', audio: 'false' };
+  const BOTH = { browser: 'true', audio: 'true' };
+
+  test("runs neither suite for a tool's update, and says so", (t) => {
+    const repo = repository(t);
+    repo.updatePackage('eslint', '99.0.0');
+    const log = decided(repo, repo.base, repo.commit('Update a tool'), NEITHER);
+    assert.match(log, /^::notice::The audio suites aren't needed: nothing they load or run changed\.$/m);
+    // With a file that needs a suite beside it, that suite runs.
+    repo.write('site/index.html', '<p>New site</p>\n');
+    decided(repo, repo.base, repo.commit('And the site'), { browser: 'true', audio: 'false' });
+    repo.write('extension/content.js', 'changed();\n');
+    decided(repo, repo.base, repo.commit('And the extension'), BOTH);
+  });
+
+  test('runs both for a package they load', (t) => {
+    const repo = repository(t);
+    repo.updatePackage('playwright-core', '99.0.0');
+    decided(repo, repo.base, repo.commit('Update Playwright'), BOTH);
+  });
+
+  test("compares with where the branch left main, not with what main has since", (t) => {
+    const repo = repository(t);
+    repo.updatePackage('eslint', '99.0.0');
+    const head = repo.commit('Update a tool');
+    repo.git('switch', '--quiet', '--detach', repo.base);
+    repo.updatePackage('ws', '99.0.0');
+    decided(repo, repo.commit('Later on main'), head, NEITHER);
+  });
+
+  test('runs both when either file is gone, new, or not one it can read', (t) => {
+    for (const file of ['package.json', 'package-lock.json']) {
+      const repo = repository(t);
+      repo.git('rm', '--quiet', file);
+      const without = repo.commit('Remove it');
+      assert.match(decided(repo, repo.base, without, BOTH), /Can't tell what the change to the packages reaches/);
+      repo.git('checkout', '--quiet', repo.base, '--', file);
+      decided(repo, without, repo.commit('Add it'), BOTH);
+      // tests/ci-changes.test.js has the other ways a file can be odd.
+      repo.write(file, '{');
+      decided(repo, repo.base, repo.commit('Break it'), BOTH);
+    }
+  });
+
+  test("the pull request's own classifier and map don't decide", (t) => {
+    const repo = repository(t);
+    repo.write(CLASSIFIER, lenientClassifier);
+    repo.write(MAP, lenientMap);
+    repo.updatePackage('ws', '99.0.0');
+    decided(repo, repo.base, repo.commit('Tampered policy'), BOTH);
+  });
+});
+
+describe("the audio workflow's classification step", () => {
+  const change = (t, options) => {
+    const repo = repository(t, options);
+    repo.updatePackage('eslint', '99.0.0');
+    return [repo, repo.commit('Update a tool')];
+  };
+
+  test('runs the suites when the base has a policy in another format', (t) => {
+    const older = `'use strict';\nprocess.stdout.write(process.argv[2] === '--policy-version' ? '3\\n' : 'browser=false\\n');\n`;
+    const [repo, head] = change(t, { classifier: older });
+    const result = repo.audio(repo.base, head);
+    assert.equal(result.status, 0, result.log);
+    assert.deepEqual(result.outputs, { audio: 'true' });
+    assert.match(result.log, /another format, so the audio suites run/);
+  });
+
+  // The suites' own condition runs them after a failure here
+  // (tests/audio-workflow.test.js).
+  test('fails, and decides nothing, without a base commit or a policy it can read', (t) => {
+    const [whole, head] = change(t);
+    for (const base of ['', '0'.repeat(40)]) {
+      const result = whole.audio(base, head);
+      assert.notEqual(result.status, 0, base);
+      assert.deepEqual(result.outputs, {}, base);
+    }
+    const versioned = (body) => `if (process.argv[2] === '--policy-version') process.stdout.write('${POLICY_VERSION}\\n');\nelse ${body}\n`;
+    for (const options of [
+      { classifier: null },
+      { map: null },
+      { map: lenientMap.replace('audio-hosted', 'audio-other') },
+      { classifier: versioned('process.exit(1);') },
+      { classifier: versioned("process.stdout.write('browser=false\\n');") }
+    ]) {
+      const [repo, changed] = change(t, options);
+      const result = repo.audio(repo.base, changed);
+      assert.notEqual(result.status, 0, JSON.stringify(options));
+      assert.deepEqual(result.outputs, {}, JSON.stringify(options));
+    }
   });
 });
 

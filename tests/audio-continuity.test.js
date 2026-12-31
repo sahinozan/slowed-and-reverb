@@ -197,7 +197,13 @@ describe('audio regression spans', () => {
     const segment = (expect) => ({ label: 'steady', fromFrame: 1000 + 4800, toFrame: 1000 + 28_800, expect });
     const tones = { channels: [{ tones: [{ hz: 352, min: 0.2, max: 0.3 }] }, { maxRms: 0.001 }] };
     assert.deepEqual(codes(span(sine(352, 0.25), silence(), { segments: [segment(tones)] })), []);
-    assert.deepEqual(codes(span(sine(440, 0.25), silence(), { segments: [segment(tones)] })), ['tone-missing']);
+    const wrong = span(sine(440, 0.25), silence(), { segments: [segment(tones)] });
+    assert.deepEqual(wrong.problems, [{ code: 'tone-missing', message: 'steady: channel 0: 352 Hz at 0 (wanted 0.2 to 0.3), strongest 440 Hz at 0.25' }]);
+    // The strongest tone is looked for only where the sound is wrong, and kept.
+    assert.deepEqual(wrong.segments[0].channels.map((channel) => channel.dominant), [{ hz: 440, amplitude: 0.25 }, undefined]);
+    const leaked = span(sine(352, 0.25), sine(528, 0.1), { segments: [segment(tones)] });
+    assert.deepEqual(codes(leaked), ['channel-not-silent']);
+    assert.deepEqual(leaked.segments[0].channels.map((channel) => channel.dominant), [undefined, { hz: 528, amplitude: 0.1 }]);
     const tail = { channels: [{ minRms: 0.005 }] };
     assert.ok(codes(span(silence(), silence(), { segments: [segment(tail)] })).includes('channel-silent'));
     const tooShort = { label: 'short', fromFrame: 1000 + 4800, toFrame: 1000 + 6000, expect: tones };

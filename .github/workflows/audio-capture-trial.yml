@@ -81,12 +81,82 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The paths above can't look inside a file, and most changes to the package
+  # files are to tools the suites never load. This job skips the suites only
+  # when nothing they load or run changed, by the policy in the base commit's
+  # checks.json and scripts/classify-ci-changes.js, as in ci.yml. The workflow
+  # itself still comes from the pull request, so a change to it always needs
+  # both suites. Runs that aren't for a pull request skip this job.
+  classify:
+    name: Classify changes for the audio suites
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      audio: ${{ steps.audio-changes.outputs.audio }}
+
+    steps:
+      - name: Check out repository
+        timeout-minutes: 2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      # Nothing is installed, so no npm cache either (see ci.yml).
+      - name: Set up Node.js
+        timeout-minutes: 2
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # If this can't decide, it fails and the suites run (see their `if`).
+      # tests/ci-workflow.test.js runs it, so keep GitHub expressions out.
+      - name: Classify the changes
+        id: audio-changes
+        timeout-minutes: 1
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Laid out like the repository, as in ci.yml.
+          policy_dir="${RUNNER_TEMP:?}/ci-policy"
+          mkdir -p "$policy_dir/scripts"
+          for file in scripts/classify-ci-changes.js checks.json; do
+            git show "$BASE_SHA:$file" > "$policy_dir/$file"
+          done
+          classifier="$policy_dir/scripts/classify-ci-changes.js"
+
+          version=$(node "$classifier" --policy-version < /dev/null)
+          if [[ "$version" != 4 ]]; then
+            echo "::notice::The base commit's policy has another format, so the audio suites run."
+            decision=audio=true
+          else
+            before=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            # --no-renames lists a renamed file's old path too.
+            decision=$(git diff --no-renames --name-only -z "$before" "$HEAD_SHA" | node "$classifier" audio "$before" "$HEAD_SHA")
+          fi
+          case "$decision" in
+            audio=true) echo "The audio suites are needed." ;;
+            audio=false) echo "::notice::The audio suites aren't needed: nothing they load or run changed." ;;
+            *) echo "::error::The classifier printed something unexpected: $decision"; exit 1 ;;
+          esac
+          echo "$decision" >> "$GITHUB_OUTPUT"
+
   linux:
     name: Audio suites, ${{ matrix.name }} (Ubuntu, PulseAudio null sink)
+    needs: classify
     # Only the run on a pull request's final commit counts, and a draft's
     # commits aren't final. Marking it ready starts this. To hear about a
-    # draft sooner, start the workflow by hand on its branch.
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    # draft sooner, start the workflow by hand on its branch. Skipped too
+    # when the job above passed and says so, and only then: if it failed or
+    # didn't run, the suites run.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !(needs.classify.result == 'success' && needs.classify.outputs.audio == 'false') }}
     runs-on: ubuntu-latest
     strategy:
       # One browser's failure doesn't stop the other's run.
