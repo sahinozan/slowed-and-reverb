@@ -1722,8 +1722,9 @@ describe('Spotify main-world audio engine', () => {
         harness.media.playbackRate = 1;
         assert.equal(realSpeed(harness), 0);
         load(harness);
-        loaded(harness);
+        setPlayer(harness, {}, 'loadstart');
         assert.equal(realSpeed(harness), 0);
+        loaded(harness);
         await settle(0);
         isHeld(harness, SPEED);
         const openNow = open ?? openLater(harness);
@@ -1808,8 +1809,19 @@ describe('Spotify main-world audio engine', () => {
       isHeld(harness, 1.5);
       // Or another extension, which works outside the page.
       setFromOutside(harness, 1.25);
-      await settle(0);
+      await harness.letTimePass(300);
       isHeld(harness, 1.25);
+      // Just before the song starts too.
+      setFromOutside(harness, 1.75);
+      await settle(0);
+      const open = openLater(harness);
+      setPlayer(harness, { paused: false }, 'play');
+      isHeld(harness, 1.75);
+      await open();
+      isFree(harness, 1.75);
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      setFromOutside(harness, 1.25);
       setPlayer(harness, { paused: false }, 'play');
       await settle(0);
       isFree(harness, 1.25);
@@ -1824,6 +1836,69 @@ describe('Spotify main-world audio engine', () => {
       isHeld(harness, SPEED);
       await open();
       setFromOutside(harness, read);
+      await settle(0);
+      isFree(harness, SPEED);
+    });
+
+    // With the effect off nothing else gives a podcast its speed again.
+    test('gives a podcast its speed again when another extension puts back a 0', async () => {
+      const { harness, open } = await waitingInFirefox();
+      await podcast(harness);
+      const read = realSpeed(harness);
+      // Meanwhile it is held against that extension at once.
+      setFromOutside(harness, 1.25);
+      await settle(0);
+      isHeld(harness, 1.25);
+      harness.media.playbackRate = 1.5;
+      await open();
+      isFree(harness, 1.5);
+      setFromOutside(harness, read);
+      await harness.letTimePass(300);
+      isFree(harness, 1.5);
+      // Not when Spotify wants it to stand still.
+      harness.media.playbackRate = 0;
+      await harness.letTimePass(1000);
+      isFree(harness, 0);
+    });
+
+    test('leaves a 0 alone that it has nothing to do with', async () => {
+      const harness = await playingHarness({ userAgent: FIREFOX_USER_AGENT });
+      await podcast(harness);
+      setFromOutside(harness, 0);
+      await harness.letTimePass(1000);
+      isFree(harness, 0);
+    });
+
+    test('does not go around in circles with an extension that guards its speed', async () => {
+      const harness = await playingHarness({ userAgent: FIREFOX_USER_AGENT });
+      let rounds = 0;
+      harness.media.addEventListener('ratechange', () => {
+        if (realSpeed(harness) === SPEED) return;
+        rounds++;
+        // Circles that never end would hang the test.
+        if (rounds < 1000) setFromOutside(harness, SPEED);
+      });
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      await settle(0);
+      await harness.letTimePass(5000);
+      await settle(0);
+      assert.ok(rounds > 0 && rounds < 30, String(rounds));
+      play(harness);
+      await settle(0);
+      isFree(harness, SPEED);
+    });
+
+    test('sleeps while Spotify holds its player still, and goes on when Spotify does', async () => {
+      const harness = await playingHarness({ userAgent: FIREFOX_USER_AGENT });
+      harness.media.playbackRate = 0;
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      assert.equal(harness.context.state, 'suspended');
+      isHeld(harness, 0);
+      harness.media.playbackRate = 1;
+      isHeld(harness, SPEED);
+      play(harness);
       await settle(0);
       isFree(harness, SPEED);
     });

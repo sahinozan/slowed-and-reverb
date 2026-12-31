@@ -741,10 +741,11 @@
         asleep: false,
         // When it was last all right: running for a song, just woken or changed.
         fineAt: window.performance.now(),
-        // Only in Firefox: the speed to give a held player back, and the limit
-        // on its wait.
+        // Only in Firefox: the speed to give a held player back, the limit on
+        // its wait, and whether it was ever held.
         heldRate: null,
-        waitTimer: null
+        waitTimer: null,
+        wasHeld: false
       };
       pipelines.set(media, pipeline);
       contextPipelines.set(context, pipeline);
@@ -798,12 +799,25 @@
     const rate = nativePlaybackRate.get.call(media);
     if (rate === 0 && pipeline.heldRate !== null) return true;
     pipeline.heldRate = rate;
+    pipeline.wasHeld = true;
     nativePlaybackRate.set.call(media, 0);
     if (nativePlaybackRate.get.call(media) === 0) return true;
     // Another extension can stand in the way, and settle for a slow speed.
     pipeline.heldRate = null;
     setNativeRate(media, rate);
     return false;
+  }
+
+  // Another extension can set a speed of its own on a held player, or read the
+  // 0 and put it back long after, and a podcast with the effect off would stand
+  // still for good. Undone with every check on the bridge and not at once, so
+  // that two scripts that disagree don't go around in circles.
+  function undoOutsideSpeed(pipeline) {
+    const { media, heldRate, wasHeld } = pipeline;
+    if (heldRate !== null) hold(pipeline);
+    else if (wasHeld && nativePlaybackRate.get.call(media) === 0) {
+      setNativeRate(media, playbackRateFor(media, effectSpeedFor(media)));
+    }
   }
 
   // Ends the wait, and doesn't hold the player again until the context has
@@ -821,6 +835,7 @@
   // output it never does. Asked again after each wait for as long as the song
   // plays.
   function wake(pipeline) {
+    if (pipeline.heldRate !== null) hold(pipeline);
     if (pipeline.waitTimer !== null) return;
     pipeline.waitTimer = window.setTimeout(() => letGo(pipeline), HOLD_MS);
     pipeline.context.resume().then(() => {
@@ -858,6 +873,7 @@
   // whatever else stops the context there, a song plays on without it.
   function tendInFirefox(pipeline) {
     const now = window.performance.now();
+    undoOutsideSpeed(pipeline);
     if (pipeline.asleep) {
       if (plays(pipeline)) wake(pipeline);
     } else if (plays(pipeline)) {
@@ -955,11 +971,13 @@
       notifyStatus();
     });
     // A held player that gets another song is back at normal speed, and another
-    // extension can set a speed of its own.
+    // extension can set a speed of its own (undoOutsideSpeed), which only
+    // matters at once if the song plays.
     for (const type of ['loadstart', 'ratechange']) {
       media.addEventListener(type, () => {
         const pipeline = pipelines.get(media);
-        if (pipeline && pipeline.heldRate !== null) hold(pipeline);
+        if (!pipeline || pipeline.heldRate === null) return;
+        if (type === 'loadstart' || !media.paused) hold(pipeline);
       });
     }
     media.addEventListener('ratechange', () => applySettings(media));
