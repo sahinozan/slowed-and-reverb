@@ -2061,22 +2061,499 @@ describe('content script audio processing', () => {
     assert.deepEqual(outputLevels(harness), [0, 1]);
   });
 
-  // Firefox's players don't wait for the context, so a song that woke it
-  // would lose its beginning while the sound device opens.
-  for (const [title, options] of [
-    ['Firefox', { userAgent: FIREFOX_AGENT }],
-    // Which doesn't say when the sound output fails.
-    ['an old Chromium', {}]
-  ]) test(`keeps the audio context running in ${title}`, async (t) => {
-    if (title !== 'Firefox') {
-      delete FakeAudioContext.prototype.onerror;
-      t.after(() => (FakeAudioContext.prototype.onerror = null));
-    }
-    const harness = await playingHarness(t, options);
+  // Which doesn't say when the sound output fails.
+  test('keeps the audio context running in an old Chromium', async (t) => {
+    delete FakeAudioContext.prototype.onerror;
+    t.after(() => (FakeAudioContext.prototype.onerror = null));
+    const harness = await playingHarness(t);
     assert.equal(harness.context.listeners.size, 0);
     pause(harness);
     await harness.letTimePass(OVER_A_MINUTE);
     assert.deepEqual(harness.context.asked, []);
+  });
+
+  // In Firefox a player doesn't wait for the context, and a song that woke it
+  // would lose its beginning while the sound device opens. So the engine holds
+  // every captured player at speed 0 while the context sleeps, and gives it
+  // its speed back once the context runs. Two things must never happen: a song
+  // that runs on unheard, and, far worse, one that is left standing still.
+  describe('while the audio context sleeps in Firefox', () => {
+    const FIVE_MINUTES = 5 * MINUTE;
+    const OVER_FIVE_MINUTES = FIVE_MINUTES + 1000;
+    const SPEED = SETTINGS.speed;
+    const NEVER = new Promise(() => {});
+
+    // The speed Firefox itself plays at, which other extensions see too.
+    const native = (harness) =>
+      Object.getOwnPropertyDescriptor(harness.window.HTMLMediaElement.prototype, 'playbackRate');
+    const realSpeed = (harness, media = harness.media) => native(harness).get.call(media);
+    const setFromOutside = (harness, speed, media = harness.media) => native(harness).set.call(media, speed);
+    // Loading puts a player back to normal speed and stops it, as the page's
+    // own load() does, and tells of it a moment later.
+    function load(harness, media = harness.media) {
+      setPlayer(media, { paused: true, ended: false });
+      setFromOutside(harness, 1, media);
+      tell(harness, 'loadstart', media);
+    }
+    // A sound output that opens when the test says so.
+    function openLater({ context }) {
+      let open;
+      context.held = new Promise((resolve) => (open = resolve));
+      return async () => {
+        context.held = null;
+        context.state = 'running';
+        open();
+        await flushPromises();
+      };
+    }
+    // Nothing of the hold is left on the player, and it has this speed.
+    function isFree(harness, speed, media = harness.media) {
+      assert.equal(realSpeed(harness, media), speed);
+      assert.equal(media.playbackRate, speed);
+      assert.equal(Object.hasOwn(media, 'playbackRate'), false);
+    }
+    function isHeld(harness, speed, media = harness.media) {
+      assert.equal(realSpeed(harness, media), 0);
+      assert.equal(media.playbackRate, speed);
+    }
+    async function asleepInFirefox(t) {
+      const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      assert.equal(harness.context.state, 'suspended');
+      harness.context.asked.length = 0;
+      return harness;
+    }
+    // Told to play, with the sound output still opening.
+    async function waitingInFirefox(t) {
+      const harness = await asleepInFirefox(t);
+      const open = openLater(harness);
+      await play(harness);
+      isHeld(harness, SPEED);
+      return { harness, open };
+    }
+
+    test('holds the song, after five minutes and not before', async (t) => {
+      const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+      assert.equal(harness.context.listeners.size, 0);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      pause(harness);
+      await harness.letTimePass(FIVE_MINUTES - 1000);
+      assert.deepEqual(harness.context.asked, []);
+      isFree(harness, SPEED);
+      await harness.letTimePass(2000);
+      assert.deepEqual(harness.context.asked, ['suspend']);
+      isHeld(harness, SPEED);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      assert.deepEqual(harness.context.asked, ['suspend']);
+      isHeld(harness, SPEED);
+    });
+
+    // Each of these has to be enough by itself.
+    for (const [title, signal] of [
+      ['its play event', (harness) => tell(harness, 'play')],
+      ['a click', (harness) => harness.window.document.dispatchEvent(new harness.window.Event('click'))],
+      ['no event at all', (harness) => harness.letTimePass(300)]
+    ]) {
+      test(`lets a song go once the sound output is open, from ${title}`, async (t) => {
+        const harness = await asleepInFirefox(t);
+        const open = openLater(harness);
+        setPlayer(harness.media, { paused: false });
+        await signal(harness);
+        await harness.letTimePass(2000);
+        assert.deepEqual(harness.context.asked, ['resume']);
+        isHeld(harness, SPEED);
+        await open();
+        isFree(harness, SPEED);
+        // For good, and without a fade of its own.
+        await harness.letTimePass(OVER_FIVE_MINUTES);
+        isFree(harness, SPEED);
+        assert.deepEqual(harness.context.asked, ['resume']);
+        assert.deepEqual(outputLevels(harness), [0, 1]);
+      });
+    }
+
+    // Firefox answers resume() only once the context runs, so with no sound
+    // output it never does.
+    test('lets a song go after three seconds without a sound output, and holds no other', async (t) => {
+      const harness = await asleepInFirefox(t);
+      const { context, media } = harness;
+      const open = openLater(harness);
+      await play(harness);
+      await harness.letTimePass(2900);
+      isHeld(harness, SPEED);
+      await harness.letTimePass(200);
+      isFree(harness, SPEED);
+      // Asked for again as long as it plays, but not over and over.
+      await harness.letTimePass(9000);
+      assert.ok(context.asked.length >= 3 && context.asked.length <= 5, String(context.asked));
+      assert.ok(context.asked.every((asked) => asked === 'resume'));
+      isFree(harness, SPEED);
+
+      // Nor does the next song wait, or another player, or a new start.
+      load(harness);
+      await play(harness);
+      isFree(harness, SPEED);
+      const other = addPlayer(harness, { paused: false });
+      await waitFor(() => context.sources.length === 2);
+      isFree(harness, SPEED, other);
+      pause(harness, other);
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      await play(harness);
+      isFree(harness, SPEED);
+
+      // The output is back. The next sleep is one like the first.
+      await open();
+      isFree(harness, SPEED);
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      assert.equal(context.state, 'suspended');
+      isHeld(harness, SPEED);
+      await play(harness);
+      isFree(harness, SPEED);
+      assert.equal(media.paused, false);
+    });
+
+    test('lets a song go at once when the browser refuses the context', async (t) => {
+      const harness = await asleepInFirefox(t);
+      harness.context.held = Promise.reject(new Error('InvalidStateError'));
+      await play(harness);
+      await flushPromises();
+      isFree(harness, SPEED);
+    });
+
+    test('lets a song go when asking for the context fails outright', async (t) => {
+      const harness = await asleepInFirefox(t);
+      harness.window.addEventListener('error', (event) => event.preventDefault());
+      harness.context.resume = () => {
+        throw new Error('it failed');
+      };
+      await play(harness);
+      await harness.letTimePass(3100);
+      assert.equal(realSpeed(harness), SPEED);
+    });
+
+    // Its page stays open with the engine in it, and nobody looks after it.
+    for (const [title, start] of [
+      ['asleep', async (t) => ({ harness: await asleepInFirefox(t) })],
+      ['waiting for the sound output', waitingInFirefox]
+    ]) {
+      for (const [output, answer] of [['opens', 'opens'], ['never opens', NEVER]]) {
+        test(`lets every player go for good when the extension is gone while ${title} and the output ${output}`, async (t) => {
+          const { harness, open } = await start(t);
+          const { context } = harness;
+          if (answer === NEVER) context.held = NEVER;
+          await harness.turnOff();
+          if (answer !== NEVER) await open?.();
+          await harness.letTimePass(answer === NEVER ? 3100 : 0);
+          isFree(harness, 1);
+          assert.equal(harness.media.preservesPitch, false);
+          assert.deepEqual(outputLevels(harness), [1, 0]);
+
+          // Whatever comes then, no player is held again.
+          pause(harness);
+          await harness.letTimePass(OVER_FIVE_MINUTES);
+          isFree(harness, 1);
+          load(harness);
+          await play(harness);
+          isFree(harness, 1);
+          assert.equal(context.state, answer === NEVER ? 'suspended' : 'running');
+          // Asked for until it runs, whatever kept it from running before.
+          if (answer === NEVER) {
+            pause(harness);
+            context.held = null;
+            await harness.letTimePass(4000);
+            assert.equal(context.state, 'running');
+          }
+          await harness.letTimePass(300);
+          assert.equal(harness.bridgeTimer(), undefined);
+        });
+      }
+    }
+
+    test('holds again after the extension is back', async (t) => {
+      const harness = await asleepInFirefox(t);
+      await harness.reinject();
+      isFree(harness, 1);
+      await harness.dispatch(ON);
+      await harness.letTimePass(1000);
+      isFree(harness, SPEED);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      isHeld(harness, SPEED);
+      await play(harness);
+      isFree(harness, SPEED);
+    });
+
+    // YouTube plays every song in the same player. As it loads one it reads
+    // the player's speed and sets it again, and a 0 there would stay.
+    for (const [title, start] of [
+      ['asleep', async (t) => ({ harness: await asleepInFirefox(t) })],
+      ['waiting for the sound output', waitingInFirefox]
+    ]) {
+      test(`holds the next song too when it is loaded while ${title}`, async (t) => {
+        const { harness, open } = await start(t);
+        const { media } = harness;
+        const speed = media.playbackRate;
+        setPlayer(media, { paused: true });
+        setFromOutside(harness, 1);
+        assert.equal(media.playbackRate, 1);
+        media.playbackRate = speed;
+        load(harness);
+        isHeld(harness, 1);
+        const openNow = open ?? openLater(harness);
+        await play(harness);
+        isHeld(harness, SPEED);
+        await openNow();
+        isFree(harness, SPEED);
+      });
+    }
+
+    test('gives a song loaded just as the output opens its speed all the same', async (t) => {
+      const { harness, open } = await waitingInFirefox(t);
+      setPlayer(harness.media, { paused: true });
+      setFromOutside(harness, 1);
+      await open();
+      isFree(harness, 1);
+      tell(harness, 'loadstart');
+      await play(harness);
+      // After the fade a change of speed waits for.
+      await harness.letTimePass(100);
+      isFree(harness, SPEED);
+    });
+
+    test('keeps the song through a seek, a pause and another start while it waits', async (t) => {
+      const { harness, open } = await waitingInFirefox(t);
+      const { context } = harness;
+      for (const type of ['seeking', 'seeked']) tell(harness, type);
+      pause(harness);
+      await harness.letTimePass(500);
+      await play(harness);
+      isHeld(harness, SPEED);
+      assert.deepEqual(context.asked, ['resume']);
+      // Paused as the output opens, it can sleep again.
+      pause(harness);
+      await open();
+      isFree(harness, SPEED);
+      await harness.letTimePass(FIVE_MINUTES - 1000);
+      assert.deepEqual(context.asked, ['resume']);
+      await harness.letTimePass(2000);
+      assert.deepEqual(context.asked, ['resume', 'suspend']);
+      isHeld(harness, SPEED);
+    });
+
+    test('waits for a song that starts just as the context goes to sleep', async (t) => {
+      const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+      pause(harness);
+      const { context } = harness;
+      const { suspend } = context;
+      let open;
+      context.suspend = function () {
+        const done = suspend.call(this);
+        open = openLater(harness);
+        setPlayer(harness.media, { paused: false });
+        tell(harness, 'play');
+        return done;
+      };
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      assert.deepEqual(context.asked, ['suspend', 'resume']);
+      isHeld(harness, SPEED);
+      await open();
+      isFree(harness, SPEED);
+    });
+
+    test('gives back the speed the page or a setting chose meanwhile, and never a 0', async (t) => {
+      const harness = await asleepInFirefox(t);
+      const { media } = harness;
+      media.playbackRate = 1.25;
+      isHeld(harness, 1.25);
+      // From a script that saw the 0 and puts back what it saw.
+      media.playbackRate = 0;
+      isHeld(harness, 1.25);
+      assert.throws(() => { media.playbackRate = 'fast'; }, { name: 'TypeError' });
+      isHeld(harness, 1.25);
+      await harness.dispatch({ ...ON, settings: { ...SETTINGS, speed: 0.6 } });
+      isHeld(harness, 0.6);
+      await harness.dispatch(OFF);
+      isHeld(harness, 1);
+      await play(harness);
+      isFree(harness, 1);
+    });
+
+    // Other extensions work outside the page, past what the page is told. One
+    // that heard of the 0 could remember it for every song to come.
+    test('takes a speed from another extension, and never tells it of the 0', async (t) => {
+      const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+      const heard = [];
+      harness.window.document.addEventListener('ratechange', () => heard.push(realSpeed(harness)), true);
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      isHeld(harness, SPEED);
+      assert.deepEqual(heard, []);
+      setFromOutside(harness, 1.5);
+      await harness.letTimePass(300);
+      isHeld(harness, 1.5);
+      assert.deepEqual(heard, [1.5]);
+
+      // Just before the song starts, with no event that says so.
+      const open = openLater(harness);
+      setFromOutside(harness, 1.6);
+      await flushPromises();
+      setPlayer(harness.media, { paused: false });
+      await harness.letTimePass(300);
+      isHeld(harness, 1.6);
+      // Once it has, not even until the next check.
+      setFromOutside(harness, 1.4);
+      await harness.letTimePass(0);
+      isHeld(harness, 1.4);
+      await open();
+      isFree(harness, 1.4);
+      assert.ok(!heard.includes(0), String(heard));
+    });
+
+    test('gives a song its speed again when another extension puts back the 0 it read', async (t) => {
+      const { harness, open } = await waitingInFirefox(t);
+      const read = realSpeed(harness);
+      await open();
+      isFree(harness, SPEED);
+      setFromOutside(harness, read);
+      await harness.letTimePass(300);
+      isFree(harness, SPEED);
+
+      // Also onto the next song, and with no sound output.
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      harness.context.held = NEVER;
+      load(harness);
+      await play(harness);
+      await harness.letTimePass(3100);
+      isFree(harness, SPEED);
+      setFromOutside(harness, read);
+      await harness.letTimePass(300);
+      isFree(harness, SPEED);
+    });
+
+    test("leaves a player alone that the engine hasn't taken", async (t) => {
+      const harness = await asleepInFirefox(t);
+      const other = harness.window.document.createElement('audio');
+      harness.window.document.body.append(other);
+      setPlayer(other, { paused: true, ended: false });
+      load(harness, other);
+      setPlayer(other, { paused: false });
+      tell(harness, 'play', other);
+      await harness.letTimePass(5000);
+      assert.equal(harness.context.sources.length, 1);
+      isFree(harness, 1, other);
+    });
+
+    test('holds a player that comes during the sleep, and frees one that goes', async (t) => {
+      const harness = await asleepInFirefox(t);
+      const { context, media } = harness;
+      const paused = addPlayer(harness, { paused: true });
+      await waitFor(() => context.sources.length === 2);
+      isHeld(harness, SPEED, paused);
+      assert.deepEqual(context.asked, []);
+
+      const [source] = context.sources;
+      media.remove();
+      await waitFor(() => source.connections.length === 0);
+      isFree(harness, SPEED);
+      harness.window.document.body.append(media);
+      await waitFor(() => source.connections.length > 0);
+      isHeld(harness, SPEED);
+
+      const open = openLater(harness);
+      const playing = addPlayer(harness, { paused: false });
+      await waitFor(() => context.sources.length === 3);
+      isHeld(harness, SPEED, playing);
+      assert.deepEqual(context.asked, ['resume']);
+      await open();
+      for (const player of [media, paused, playing]) isFree(harness, SPEED, player);
+    });
+
+    // Then the context runs on, as it always did.
+    for (const [title, take] of [
+      ['has a speed of its own in the page', (harness) => {
+        Object.defineProperty(harness.media, 'playbackRate', { configurable: true, writable: true, value: 1.3 });
+      }],
+      ["can't be changed", (harness) => Object.preventExtensions(harness.media)]
+    ]) {
+      test(`keeps the context running when a player ${title}`, async (t) => {
+        const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+        const other = addPlayer(harness, { paused: true });
+        await waitFor(() => harness.context.sources.length === 2);
+        take(harness);
+        pause(harness);
+        await harness.letTimePass(1000);
+        let changes = 0;
+        other.addEventListener('ratechange', () => changes++);
+        await harness.letTimePass(2 * OVER_FIVE_MINUTES);
+        assert.deepEqual(harness.context.asked, []);
+        isFree(harness, SPEED, other);
+        // Tried again only every five minutes: held and given back each time.
+        assert.ok(changes <= 4, String(changes));
+        assert.notEqual(realSpeed(harness), 0);
+      });
+    }
+
+    test('keeps the context running when speed 0 is not let through', async (t) => {
+      const harness = await createContentHarness({ userAgent: FIREFOX_AGENT, engineComesLater: true });
+      t.after(() => close(harness));
+      const { prototype } = harness.window.HTMLMediaElement;
+      const { get, set } = native(harness);
+      Object.defineProperty(prototype, 'playbackRate', {
+        configurable: true,
+        get,
+        set(speed) {
+          set.call(this, Math.max(0.1, speed));
+        }
+      });
+      harness.injectEngine();
+      setPlayer(harness.media, { paused: true });
+      await harness.dispatch(ON);
+      const { context } = harness;
+      context.asked.length = 0;
+      await harness.letTimePass(2 * OVER_FIVE_MINUTES);
+      assert.deepEqual(context.asked, []);
+      isFree(harness, SPEED);
+    });
+
+    test('gives a player its speed back whatever the page did to it meanwhile', async (t) => {
+      for (const [change, own] of [
+        [(media) => Object.freeze(media)],
+        [(media) => delete media.playbackRate],
+        [(media) => Object.defineProperty(media, 'playbackRate', { configurable: true, get: () => 1.3, set() {} }), 1.3]
+      ]) {
+        const harness = await asleepInFirefox(t);
+        let paused = true;
+        Object.defineProperty(harness.media, 'paused', { configurable: true, get: () => paused });
+        change(harness.media);
+        paused = false;
+        tell(harness, 'play');
+        await harness.letTimePass(300);
+        assert.notEqual(realSpeed(harness), 0);
+        setFromOutside(harness, 0.9);
+        await harness.letTimePass(300);
+        assert.equal(realSpeed(harness), 0.9);
+        assert.equal(harness.media.playbackRate, own ?? 0.9);
+      }
+    });
+
+    // Whatever else keeps the context from running there, songs play on.
+    test('never holds a player for a context it did not put to sleep', async (t) => {
+      const harness = await playingHarness(t, { userAgent: FIREFOX_AGENT });
+      harness.context.state = 'suspended';
+      await harness.letTimePass(20_000);
+      isFree(harness, SPEED);
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      isFree(harness, SPEED);
+      assert.deepEqual(harness.context.asked, []);
+      // Nor does the engine wait for it once the extension is gone.
+      await harness.turnOff();
+      await harness.letTimePass(300);
+      assert.equal(harness.bridgeTimer(), undefined);
+    });
   });
 
   test('initializes safely before the document body exists', async (t) => {

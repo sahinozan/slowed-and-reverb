@@ -10,3 +10,6 @@ const { firefoxBrowser } = require('./browsers');
 const { defineRegression } = require('./regression');
 
 defineRegression(firefoxBrowser({ addonManager: true }));
+
+// Then, in browsers of its own, a song after a long pause.
+require('./firefox-sleep');

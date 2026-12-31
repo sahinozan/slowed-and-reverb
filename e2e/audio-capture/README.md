@@ -20,7 +20,7 @@ and results", and in this README's longer form at `c61a674`.
 ```sh
 npx playwright install --no-shell chromium   # once, as for npm run test:e2e
 npm run test:audio:chromium                  # the suite in Playwright's Chromium, about 4 minutes
-npm run test:audio:firefox                   # the suite in the installed Firefox, about 4.5 minutes
+npm run test:audio:firefox                   # the suite in the installed Firefox, about 5 minutes
 npm run test:audio-trial:chromium            # the trial in Chromium, about 1 minute
 npm run test:audio-trial:firefox             # the trial in Firefox, about 45 seconds
 ```
@@ -102,6 +102,13 @@ worklet's first block a block or more behind; the recorder corrects that
 one number (`initialFrameLabel`) where the native clock confirms it.
 
 ## What it checks
+
+`firefox-sleep.js`, part of the Firefox suite, records nothing. It pauses a
+song until the YouTube engine's audio context sleeps, with a sound output that
+takes 1.5 seconds to open (a preference Firefox has for this), and checks that
+the song, the next one and a seek start only once it is open, also when the
+extension is turned off meanwhile, and that a song goes on without an output
+that takes too long. Firefox's volume is 0 there.
 
 `regression.js` defines the checks and `metrics.js` the measurements
 (tested without a browser in `tests/audio-*.test.js`): speed, pitch and

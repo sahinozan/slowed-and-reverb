@@ -119,16 +119,26 @@
   // longest echo takes about 30 seconds to die away, and after 30 seconds of
   // silence Chromium closes the sound device by itself. So by a minute
   // nothing is cut off, and waking opens the device no more often than before.
-  const IDLE_MS = 60000;
+  // Firefox keeps the device open for as long as the context runs, which also
+  // keeps the computer awake, and there a song that wakes it has to wait
+  // (hold), so shorter pauses are left alone.
+  const IDLE_MS = FIREFOX ? 300000 : 60000;
   // How long the engine rests before it tries a sound output that failed
   // again, and how long it gives one that hasn't answered. Headphones can
   // take two seconds, and Chromium waits five after the Mac has slept.
   const RETRY_MS = 1000;
   const START_MS = 10000;
-  // Not in Firefox: its players don't wait for the context, so the start of
-  // the next song would be lost while the sound device opens. Nor in an old
-  // Chromium, which doesn't say when the sound output has failed.
-  const SLEEPS = !FIREFOX && 'onerror' in (window.AudioContext?.prototype ?? {});
+  // How long a song waits for the context in Firefox. The Mac's speakers take
+  // about 50 ms to open, and headphones up to two seconds.
+  const HOLD_MS = 3000;
+  // A player's speed as Firefox has it, whatever the page is told (heldSpeed).
+  const nativeSpeed = FIREFOX
+    ? Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate')
+    : null;
+  // Not in an old Chromium, which doesn't say when the sound output has failed.
+  const SLEEPS = FIREFOX
+    ? Boolean(nativeSpeed?.get && nativeSpeed.set)
+    : 'onerror' in (window.AudioContext?.prototype ?? {});
 
   let audioContext = null;
   let impulseResponse = null;
@@ -140,10 +150,18 @@
   const activePipelines = new Map();
   const pendingData = new WeakSet();
   let mediaProcessTimer = null;
-  // Whether this engine, and not the browser, has suspended the context.
+  // Whether this engine, and not the browser, has suspended the context. In
+  // Firefox until it runs again, in Chromium until it is asked to.
   let asleep = false;
   // When it was last all right: running for a song, just woken or changed.
   let fineAt = 0;
+  // Only in Firefox: whether captured players are held while the context
+  // sleeps, the speed to give each of them back, the one each got back last,
+  // and the limit on their wait.
+  let holding = false;
+  const heldSpeeds = new Map();
+  const freedSpeeds = new WeakMap();
+  let waitTimer = null;
 
   let currentSettings = { ...NEUTRAL_SETTINGS };
   let effectEnabled = false;
@@ -369,6 +387,10 @@
   // only if one does; a context the browser holds back is always asked for.
   function resumeAudioContext() {
     if (!audioContext || (asleep && !somethingPlays())) return;
+    if (FIREFOX && asleep) {
+      wake();
+      return;
+    }
     if (asleep || audioContext.state === 'suspended') audioContext.resume().catch(() => {});
     asleep = false;
     fineAt = window.performance.now();
@@ -379,6 +401,106 @@
     audioContext.suspend().catch(() => {});
   }
 
+  // Firefox's players don't wait for the context as Chromium's do. A song that
+  // woke it would run on unheard until the sound device is open, and lose its
+  // beginning. So while the context sleeps, the engine holds every captured
+  // player at speed 0. There it can be played, paused, moved and given another
+  // song as ever, but stays where it is. It gets its speed back once the
+  // context runs, or after HOLD_MS if it doesn't by then: a song without sound
+  // is what Firefox plays when there is no output, and one that stands still
+  // is worse.
+  function hold(media) {
+    const speed = holding ? nativeSpeed.get.call(media) : 0;
+    if (speed === 0) return;
+    if (!heldSpeeds.has(media)) {
+      // Something else in the page looks after this player's speed.
+      if (Object.hasOwn(media, 'playbackRate') || !Object.isExtensible(media)) return;
+      Object.defineProperty(media, 'playbackRate', heldSpeed);
+    }
+    heldSpeeds.set(media, speed);
+    nativeSpeed.set.call(media, 0);
+    // Another extension can stand in the way, and settle for a slow speed.
+    if (nativeSpeed.get.call(media) !== 0) nativeSpeed.set.call(media, speed);
+  }
+
+  // What the page, and the rest of this engine, gets for the speed of a held
+  // player: the speed it goes back to. YouTube reads the speed, loads a song
+  // and sets what it read, and with a 0 the song would stand still for good.
+  // So a 0 that comes back doesn't count.
+  const heldSpeed = {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return nativeSpeed.get.call(this) || (heldSpeeds.get(this) ?? 0);
+    },
+    set(speed) {
+      nativeSpeed.set.call(this, speed);
+      hold(this);
+    }
+  };
+
+  // Whether every captured player could be held.
+  function holdPlayers() {
+    holding = true;
+    const players = [...activePipelines.keys()];
+    players.forEach(hold);
+    if (players.every((media) => nativeSpeed.get.call(media) === 0)) return true;
+    letGo();
+    return false;
+  }
+
+  function giveBack(media) {
+    const speed = heldSpeeds.get(media);
+    if (!heldSpeeds.delete(media)) return;
+    freedSpeeds.set(media, speed);
+    if (Object.getOwnPropertyDescriptor(media, 'playbackRate')?.get === heldSpeed.get) {
+      delete media.playbackRate;
+    }
+    // It isn't 0 when another song has just been loaded, at normal speed.
+    if (nativeSpeed.get.call(media) === 0) nativeSpeed.set.call(media, speed);
+  }
+
+  // Another extension that read the 0 can put it back long after the hold, and
+  // the song would stand still for good. Looked for with every check on the
+  // bridge, so that two scripts that disagree don't go around in circles.
+  function undoZero(media) {
+    const speed = freedSpeeds.get(media);
+    if (speed && nativeSpeed.get.call(media) === 0) nativeSpeed.set.call(media, speed);
+  }
+
+  // Ends the wait, and holds no player again until the context has run: with
+  // no output at all, not every song should wait.
+  function letGo() {
+    window.clearTimeout(waitTimer);
+    waitTimer = null;
+    holding = false;
+    [...heldSpeeds.keys()].forEach(giveBack);
+  }
+
+  // Firefox answers resume() once the context runs, and not before, so with no
+  // output it never does. Asked again after each wait for as long as a song
+  // plays.
+  function wake() {
+    [...activePipelines.keys()].forEach(hold);
+    if (waitTimer !== null) return;
+    waitTimer = window.setTimeout(letGo, HOLD_MS);
+    audioContext.resume().then(() => {
+      asleep = false;
+      fineAt = window.performance.now();
+      letGo();
+    }, letGo);
+  }
+
+  // A held player that gets another song is back at normal speed, and another
+  // extension can set a speed past heldSpeed. Nobody is told of the 0: an
+  // extension could remember it as the listener's own speed.
+  function handleHeldPlayer(event) {
+    const media = event.target;
+    if (!holding || !activePipelines.has(media)) return;
+    if (event.type === 'loadstart' || !media.paused) hold(media);
+    if (event.type === 'ratechange' && nativeSpeed.get.call(media) === 0) event.stopImmediatePropagation();
+  }
+
   // The one rule: while a captured player plays, the context runs, and once
   // none has for a minute, it sleeps. Asked with every check on the bridge,
   // it goes by what the players and the context say of themselves then, and
@@ -386,6 +508,10 @@
   // wrong, a song that plays gets its sound back by itself.
   function tendAudioContext() {
     if (!SLEEPS || !audioContext) return;
+    if (FIREFOX) {
+      tendInFirefox();
+      return;
+    }
     const running = audioContext.state === 'running';
     const sinceFine = window.performance.now() - fineAt;
     if (!somethingPlays()) {
@@ -396,6 +522,23 @@
       // From the start: see handleOutputError.
       if (!asleep) sleep();
       resumeAudioContext();
+    }
+  }
+
+  // The same rule for Firefox, where the engine only ever wakes its own sleep:
+  // whatever else stops the context there, a song plays on without it.
+  function tendInFirefox() {
+    const now = window.performance.now();
+    if (!holding) [...activePipelines.keys()].forEach(undoZero);
+    if (asleep) {
+      // A speed set past heldSpeed since the last check ends a player's hold.
+      if (somethingPlays()) wake();
+      else [...activePipelines.keys()].forEach(hold);
+    } else if (somethingPlays()) {
+      fineAt = now;
+    } else if (audioContext.state === 'running' && now - fineAt >= IDLE_MS) {
+      if (holdPlayers()) sleep();
+      else fineAt = now;
     }
   }
 
@@ -697,13 +840,17 @@
     media.addEventListener('play', pipeline.playListener);
     pipeline.connected = true;
     activePipelines.set(media, pipeline);
-    if (asleep) resumeAudioContext();
+    if (asleep) {
+      hold(media);
+      resumeAudioContext();
+    }
     return true;
   }
 
   function disconnectPipeline(media, pipeline) {
     if (!pipeline.connected) return;
 
+    giveBack(media);
     pipeline.source.disconnect();
     pipeline.bypass.disconnect();
     pipeline.processed.disconnect();
@@ -725,7 +872,7 @@
   function openAudioContext() {
     if (audioContext) return;
     audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    if (SLEEPS) audioContext.addEventListener('error', handleOutputError);
+    if (SLEEPS && !FIREFOX) audioContext.addEventListener('error', handleOutputError);
     // Its minute begins now: the player it is opened for can still turn out to
     // be protected, and then nothing ever plays in it.
     fineAt = window.performance.now();
@@ -837,7 +984,10 @@
       pipelines.set(media, pipeline);
       activePipelines.set(media, pipeline);
       // This one may be playing already.
-      if (asleep) resumeAudioContext();
+      if (asleep) {
+        hold(media);
+        resumeAudioContext();
+      }
 
       // Reused media elements often reset playbackRate when a new track starts.
       media.addEventListener('play', pipeline.playListener);
@@ -1039,6 +1189,10 @@
 
     // Browsers may require a later page gesture before a suspended AudioContext can resume.
     document.addEventListener('click', resumeAudioContext);
+
+    if (!FIREFOX || !SLEEPS) return;
+    window.addEventListener('loadstart', handleHeldPlayer, true);
+    window.addEventListener('ratechange', handleHeldPlayer, true);
   }
 
   // content.js cancels this event while the extension is running. When the
@@ -1060,7 +1214,7 @@
       if (bridgeAnswers()) return;
 
       // The rule goes on until the context runs, and leaves it running.
-      if (!SLEEPS || audioContext?.state !== 'suspended') {
+      if (FIREFOX ? !asleep : !SLEEPS || audioContext?.state !== 'suspended') {
         window.clearInterval(bridgeCheckTimer);
         bridgeCheckTimer = null;
       }
@@ -1069,6 +1223,9 @@
         processMediaElements();
       }
       bridgeConnected = false;
+      // No player may stay held by an engine nobody looks after, so the context
+      // is asked for with no song too, until it runs.
+      if (FIREFOX && asleep) wake();
     }, BRIDGE_CHECK_MS);
   }
 

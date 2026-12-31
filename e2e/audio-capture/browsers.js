@@ -188,7 +188,7 @@ function firefoxPath() {
 const FIREFOX_EXTENSION_ID = 'slowed-reverb@sahinozan';
 
 // The installed Firefox, headless, with puppeteer's own preferences only: no
-// autoplay or audio preferences are set. It starts through
+// autoplay or audio preferences are set, unless `preferences` has some. It starts through
 // e2e/firefox-launch.js, which reports how the start went (in the log and in
 // firefox-launch.txt with the evidence) without changing how Firefox is
 // started. `addonManager` also lets the test use Firefox's add-on manager,
@@ -196,7 +196,7 @@ const FIREFOX_EXTENSION_ID = 'slowed-reverb@sahinozan';
 // e2e/firefox-shutdown.js).
 // Firefox puts an extension's declared content scripts back into open tabs
 // when it is turned on again, so reinjectDriver has nothing to do.
-function firefoxBrowser({ addonManager = false } = {}) {
+function firefoxBrowser({ addonManager = false, preferences } = {}) {
   const puppeteer = require('puppeteer-core');
   let browser = null;
   let extensionId = null;
@@ -221,6 +221,7 @@ function firefoxBrowser({ addonManager = false } = {}) {
     canRemove: true,
     async start({ extensionDir, artifacts }) {
       const options = { browser: 'firefox', executablePath: firefoxPath(), headless: true };
+      if (preferences) options.extraPrefsFirefox = preferences;
       if (addonManager) {
         options.args = ['--remote-allow-system-access'];
         // Firefox 159 removed the switch and takes only this; earlier
@@ -247,7 +248,7 @@ function firefoxBrowser({ addonManager = false } = {}) {
         version: await browser.version(),
         userAgent: await browser.userAgent(),
         headless: true,
-        preferences: "puppeteer-core's defaults only",
+        preferences: preferences ?? "puppeteer-core's defaults only",
         addonManager,
         launchMs
       };
