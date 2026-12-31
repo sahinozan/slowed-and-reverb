@@ -118,8 +118,9 @@ h1 {
 }
 .lede { max-width: 42rem; margin: clamp(12px, 2vh, 20px) auto 0; font-size: clamp(1.1rem, 1.5vw, 1.3rem); color: var(--muted); }
 
-.cassette { margin: clamp(20px, 3.5vh, 36px) 0 0; width: var(--deck-w); }
+.cassette { position: relative; margin: clamp(20px, 3.5vh, 36px) 0 0; width: var(--deck-w); }
 .cassette svg { width: 100%; height: auto; display: block; filter: drop-shadow(0 24px 30px var(--shade)); }
+.cassette .reels { position: absolute; inset: 0; filter: none; pointer-events: none; }
 .shell { fill: var(--shell); }
 .shell-line { stroke: var(--rule); }
 .label { fill: var(--frame); }

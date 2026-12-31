@@ -432,6 +432,21 @@ async function expectPopupDrivesDemo(page, { timeout = 5_000 } = {}) {
   await expect.poll(async () => (await media(page))?.rate, { timeout }).toBe(1.2);
 }
 
+// What the browser shows of the left and the right reel, and the animation that
+// turns each (site/app.js). A play or a pause takes effect with the next frame,
+// so this waits for it.
+const reels = (page) => page.evaluate(() => Promise.all(['reel-left', 'reel-right'].map(async (id) => {
+  const reel = document.getElementById(id);
+  const [spin] = reel.getAnimations();
+  while (spin?.pending) await new Promise((resolve) => setTimeout(resolve, 10));
+  return {
+    shown: window.getComputedStyle(reel).transform,
+    state: spin?.playState,
+    rate: spin?.playbackRate,
+    clock: spin?.currentTime
+  };
+})));
+
 test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, async ({ page, siteUrl }) => {
   await page.setViewportSize(VIEWPORTS.desktop);
   await openHome(page, siteUrl);
@@ -439,9 +454,9 @@ test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, a
   await expectDemoPlays(page);
   expect((await media(page)).rate).toBe(0.8);
   // The reels turn while it plays.
-  const reel = () => page.locator('#reel-left').getAttribute('transform');
-  const angle = await reel();
-  await expect.poll(reel).not.toBe(angle);
+  const angle = async () => (await reels(page))[0].shown;
+  const before = await angle();
+  await expect.poll(angle).not.toBe(before);
 
   // The popup drives the demo...
   await expectPopupDrivesDemo(page);
@@ -493,6 +508,96 @@ test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, a
   await page.waitForTimeout(300);
   expect((await media(page)).time).toBe(stopped);
   await expect(page.locator('#play-error')).toBeHidden();
+});
+
+// The page's own calls for a frame; the popup keeps its own.
+function countFrames() {
+  if (window !== window.top) return;
+  const ask = window.requestAnimationFrame.bind(window);
+  window.__framesAsked = 0;
+  window.requestAnimationFrame = (callback) => {
+    window.__framesAsked++;
+    return ask(callback);
+  };
+}
+
+test(`the browser turns the reels without the page's script, and they go on from where they stopped ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.addInitScript(countFrames);
+  await openHome(page, siteUrl);
+  const press = async (playing) => {
+    await page.locator('#play').click();
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', String(playing));
+  };
+  // How far the middle of each reel is from the middle of its tape, in pixels.
+  const offCenter = () => page.evaluate(() => Math.max(...['reel-left', 'reel-right'].flatMap((id, index) => {
+    const [reel, tape] = [document.getElementById(id).querySelector('.hub'), document.querySelectorAll('.tape')[index]]
+      .map((element) => element.getBoundingClientRect());
+    return [reel.left + reel.right - tape.left - tape.right, reel.top + reel.bottom - tape.top - tape.bottom].map((twice) => Math.abs(twice / 2));
+  })));
+  const atRest = { shown: 'none' };
+  expect(await reels(page)).toEqual([atRest, atRest]);
+
+  await press(true);
+  const turning = { state: 'running', rate: 0.8 };
+  expect(await reels(page)).toMatchObject([turning, turning]);
+  await page.setViewportSize(VIEWPORTS.phone);
+  await press(false);
+  const stopped = await reels(page);
+  const [left, right] = stopped;
+  expect(left.state).toBe('paused');
+  // 110 degrees a second at the song's own speed, both alike. Firefox can stop
+  // them a hundredth of a millisecond apart, and show an angle a moment older.
+  expect(Math.abs(right.clock - left.clock)).toBeLessThan(1);
+  const [cos, sin] = left.shown.match(/-?[\d.e-]+/g).map(Number);
+  const angle = (left.clock / 1000) * 110 * (Math.PI / 180);
+  expect(cos).toBeCloseTo(Math.cos(angle), 1);
+  expect(sin).toBeCloseTo(Math.sin(angle), 1);
+  expect(await offCenter(), 'the reels stay on the tape').toBeLessThan(1);
+  await page.waitForTimeout(200);
+  expect(await reels(page), 'the reels stop with the song').toEqual(stopped);
+
+  // At another speed the reels neither jump nor lag.
+  await page.locator('#speed').fill('1.2');
+  await expect(page.locator('#speed-out')).toHaveText('1.20×');
+  expect(await reels(page)).toEqual(stopped.map((reel) => ({ ...reel, rate: 1.2 })));
+  await press(true);
+  const [again] = await reels(page);
+  expect(again).toMatchObject({ state: 'running', rate: 1.2 });
+  expect(again.clock).toBeGreaterThanOrEqual(left.clock);
+  expect(again.clock - left.clock).toBeLessThan(3_000);
+
+  // Paused and played again before the next frame.
+  await page.evaluate(() => {
+    document.getElementById('play').click();
+    document.getElementById('play').click();
+  });
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => reels(page)).toMatchObject([{ state: 'running' }, { state: 'running' }]);
+  expect(await page.evaluate(() => window.__framesAsked), 'frames the page asked for').toBe(0);
+});
+
+test(`the reels stand still for a visitor who prefers reduced motion ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  // Playwright can't set this in Firefox (page.emulateMedia), so the page is told.
+  await page.addInitScript(() => {
+    const matchMedia = window.matchMedia.bind(window);
+    window.matchMedia = (query) => (query === '(prefers-reduced-motion: reduce)' ? { matches: true } : matchMedia(query));
+  });
+  await openHome(page, siteUrl);
+  await expectDemoPlays(page);
+  expect(await reels(page)).toEqual([{ shown: 'none' }, { shown: 'none' }]);
+});
+
+test(`the song plays in a browser that can't turn the reels ${PLAYBACK}`, async ({ page, siteUrl }) => {
+  await page.addInitScript(() => { delete window.Element.prototype.animate; });
+  await openHome(page, siteUrl);
+  await expectDemoPlays(page);
+  await page.locator('#play').click();
+  await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+  await expectDemoPlays(page, { name: 'demo-playback-again.json' });
+  expect(await reels(page)).toEqual([{ shown: 'none' }, { shown: 'none' }]);
+  await expect(page.locator('.cassette .hub')).toHaveCount(2);
+  await expect(page.locator('.reels')).toHaveCount(1);
 });
 
 test("the popup's theme colors the page and the next page", async ({ page, siteUrl }) => {
