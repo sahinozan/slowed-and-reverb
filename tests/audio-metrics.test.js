@@ -187,14 +187,12 @@ describe('audio capture trial measurements', () => {
   });
 
   test('looks for the strongest tone only where the sound is wrong, and keeps it', () => {
-    const parts = window({ left: sine(660, 0.25), right: sine(660, 0.25) });
+    const parts = window({ left: sine(880, 0.25), right: sine(660, 0.25) });
     const m = measureWindow(parts.before, parts.after, parts.read, { tones: STEREO_TONES });
-    const strongest = { hz: 660, amplitude: 0.25 };
-    assert.deepEqual(captureProblems(m, STEREO, parts.read).map((problem) => problem.message), [
-      'channel 0: 440 Hz at 0 (wanted 0.2 to 0.3), strongest 660 Hz at 0.25',
-      'channel 0: 660 Hz at 0.25 (wanted 0 to 0.005), strongest 660 Hz at 0.25'
+    assert.deepEqual(captureProblems(m, STEREO, parts.read), [
+      { code: 'tone-missing', message: 'channel 0: 440 Hz at 0 (wanted 0.2 to 0.3), strongest 880 Hz at 0.25' }
     ]);
-    assert.deepEqual(m.channels.map((channel) => channel.dominant), [strongest, undefined]);
+    assert.deepEqual(m.channels.map((channel) => channel.dominant), [{ hz: 880, amplitude: 0.25 }, undefined]);
 
     // A window nothing was recorded in has no tone to name.
     const none = window({ left: new Float32Array(0), right: new Float32Array(0) });
