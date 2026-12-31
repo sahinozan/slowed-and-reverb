@@ -99,7 +99,7 @@ function window({ left, right, contextAdvance = 1, state = 'running', lostFrames
 }
 
 function problemCodes(parts, expect, tones) {
-  return captureProblems(measureWindow(parts.before, parts.after, parts.read, { tones }), expect).map(
+  return captureProblems(measureWindow(parts.before, parts.after, parts.read, { tones }), expect, parts.read).map(
     (problem) => problem.code
   );
 }
@@ -184,6 +184,21 @@ describe('audio capture trial measurements', () => {
 
     const muted = window({ left: sine(440, 0.25), right: sine(660, 0.25), media: { muted: true } });
     assert.deepEqual(problemCodes(muted, { media: { rate: 1 } }), ['media-muted']);
+  });
+
+  test('looks for the strongest tone only where the sound is wrong, and keeps it', () => {
+    const parts = window({ left: sine(660, 0.25), right: sine(660, 0.25) });
+    const m = measureWindow(parts.before, parts.after, parts.read, { tones: STEREO_TONES });
+    const strongest = { hz: 660, amplitude: 0.25 };
+    assert.deepEqual(captureProblems(m, STEREO, parts.read).map((problem) => problem.message), [
+      'channel 0: 440 Hz at 0 (wanted 0.2 to 0.3), strongest 660 Hz at 0.25',
+      'channel 0: 660 Hz at 0.25 (wanted 0 to 0.005), strongest 660 Hz at 0.25'
+    ]);
+    assert.deepEqual(m.channels.map((channel) => channel.dominant), [strongest, undefined]);
+
+    // A window nothing was recorded in has no tone to name.
+    const none = window({ left: new Float32Array(0), right: new Float32Array(0) });
+    assert.deepEqual(problemCodes({ ...none, read: null }, STEREO, STEREO_TONES), ['no-frames', 'no-signal', 'tone-missing', 'tone-missing']);
   });
 
   test('a stopped clock, lost frames or bad samples fail, whatever the signal', () => {
