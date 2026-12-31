@@ -562,7 +562,8 @@ input[type="range"]:disabled {
    the theme is there at once. It has to win over every fade in this file,
    whatever its selector. `*` doesn't reach a slider's thumb, and a browser
    drops a whole rule that names the other's. */
-.theme-opening * {
+.theme-opening *,
+.theme-opening *::before {
   transition: none !important;
 }
 
