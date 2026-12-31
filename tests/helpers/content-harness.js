@@ -53,9 +53,9 @@ class FakeAudioParam {
     return this.valueAt(this.context?.currentTime ?? 0);
   }
 
+  // As in browsers, what is scheduled for later stays.
   set value(value) {
-    this.intrinsic = value;
-    this.events = [];
+    this.setValueAtTime(value, this.context?.currentTime ?? 0);
   }
 
   valueAt(time) {
@@ -87,6 +87,7 @@ class FakeAudioParam {
   }
 
   linearRampToValueAtTime(value, endTime) {
+    this.context?.countInTask('changes');
     this.ramps.push({ to: value, endTime });
     this.insert({ type: 'ramp', value, time: endTime });
   }
@@ -119,25 +120,70 @@ class FakeAudioNode {
   }
 
   disconnect(target) {
+    // As browsers do.
+    if (target && !this.connections.some((connection) => connection.target === target)) {
+      throw new Error(`InvalidAccessError: the ${this.type} isn't connected to that ${target.type}`);
+    }
     this.connections = target
       ? this.connections.filter((connection) => connection.target !== target)
       : [];
   }
 }
 
+// The reverb. `builds` counts the impulse responses it was given: browsers
+// take a few milliseconds of the page's time to take one in, and hold about
+// 20 MB for it until `buffer` is null again.
+class FakeConvolver extends FakeAudioNode {
+  builds = 0;
+  #context;
+  #buffer = null;
+
+  constructor(context) {
+    super('convolver', context);
+    this.#context = context;
+  }
+
+  get buffer() {
+    return this.#buffer;
+  }
+
+  set buffer(buffer) {
+    if (buffer) {
+      const { sampleRate } = this.#context;
+      if (buffer.sampleRate !== sampleRate) {
+        throw new Error(`NotSupportedError: a buffer at ${buffer.sampleRate} Hz in a context at ${sampleRate} Hz`);
+      }
+      this.builds++;
+      this.#context.countInTask('builds');
+    }
+    this.#buffer = buffer;
+  }
+}
+
 class FakeAudioContext {
   static instances = [];
   static mediaSourceError = null;
+  static sampleRate = 20;
 
-  // Lets time pass on every audio clock, so scheduled changes complete.
+  // Lets time pass on every audio clock, so scheduled changes complete. The
+  // clock of a suspended context stands still.
   static advance(seconds) {
-    for (const context of FakeAudioContext.instances) context.currentTime += seconds;
+    for (const context of FakeAudioContext.instances) {
+      if (context.state === 'running') context.currentTime += seconds;
+    }
   }
 
   constructor() {
-    this.sampleRate = 20;
+    this.sampleRate = FakeAudioContext.sampleRate;
     this.currentTime = 0;
     this.state = 'running';
+    // Every resume() and suspend(), in order.
+    this.asked = [];
+    // What a browser that won't let the context run answers to resume().
+    this.held = null;
+    // How many more times the sound output fails when the context starts.
+    this.failures = 0;
+    this.listeners = new Map();
     this.destination = new FakeAudioNode('destination', this);
     this.filters = [];
     this.gains = [];
@@ -147,11 +193,58 @@ class FakeAudioContext {
     this.panners = [];
     this.waveShapers = [];
     this.buffers = [];
+    this.convolvers = [];
+    this.delays = [];
+    this.changesHeldUp = 0;
+    hide(this, 'task', null);
     FakeAudioContext.instances.push(this);
   }
 
+  // Counts the changes scheduled in a task of the page that also built a
+  // reverb, before or after them (changesHeldUp). In Firefox the clock a page
+  // reads stands still for as long as a task runs, and what it scheduled
+  // reaches the sound when the task ends. Building a reverb can take longer
+  // than changes are scheduled ahead, so such a change comes too late, and
+  // jumps.
+  countInTask(what) {
+    if (!this.task) {
+      const task = { builds: 0, changes: 0 };
+      this.task = task;
+      // Runs once the task is over.
+      Promise.resolve().then(() => {
+        this.task = null;
+        if (task.builds > 0) this.changesHeldUp += task.changes;
+      });
+    }
+    this.task[what]++;
+  }
+
+  addEventListener(type, listener) {
+    this.listeners.set(type, listener);
+  }
+
+  // Browsers report a new state a moment after they are asked for it. As in
+  // Chromium, a start whose sound output fails is told by an error event, and
+  // no resume() tries again until the context has been suspended.
   async resume() {
+    this.asked.push('resume');
+    await null;
+    if (this.held) return this.held;
+    if (this.stuck) return new Promise(() => {});
+    if (this.failures > 0) {
+      this.failures -= 1;
+      this.stuck = true;
+      this.listeners.get('error')?.();
+      return new Promise(() => {});
+    }
     this.state = 'running';
+  }
+
+  async suspend() {
+    this.asked.push('suspend');
+    await null;
+    this.stuck = false;
+    this.state = 'suspended';
   }
 
   createBuffer(channels, length, sampleRate) {
@@ -183,11 +276,15 @@ class FakeAudioContext {
   }
 
   createConvolver() {
-    return new FakeAudioNode('convolver', this);
+    const node = new FakeConvolver(this);
+    this.convolvers.push(node);
+    return node;
   }
 
   createDelay() {
-    return new FakeAudioNode('delay', this);
+    const node = new FakeAudioNode('delay', this);
+    this.delays.push(node);
+    return node;
   }
 
   createWaveShaper() {
@@ -230,6 +327,28 @@ class FakeAudioContext {
     return new FakeAudioNode('merger', this);
   }
 }
+// An old Chromium doesn't have it, and never says that the output failed.
+FakeAudioContext.prototype.onerror = null;
+
+// What of the effect is at work in a context, for each of its players: how
+// many connections feed the reverb, the saturation and the echo, and whether
+// the reverb holds its impulse response. (The echo's own feedback is a second
+// connection.) A branch no connection feeds costs a browser nothing.
+function branchesAtWork(context) {
+  const connections = [...context.filters, ...context.gains].flatMap((node) => node.connections);
+  const feeding = (node) => connections.filter(({ target }) => target === node).length;
+  return context.sources.map((source, index) => ({
+    reverb: feeding(context.convolvers[index]),
+    impulse: context.convolvers[index].buffer !== null,
+    saturation: feeding(context.waveShapers[index]),
+    echo: feeding(context.delays[index])
+  }));
+}
+
+// The nodes that lead to `node`, by their ids.
+function inputsOf(context, node) {
+  return [...context.filters, ...context.gains].filter(({ connections }) => connections.some(({ target }) => target === node)).map(({ id }) => id);
+}
 
 async function createContentHarness(options = {}) {
   FakeAudioContext.instances = [];
@@ -246,12 +365,15 @@ async function createContentHarness(options = {}) {
   const runtimeMessages = [];
   const warnings = [];
 
-  Object.defineProperty(window.document, 'readyState', { configurable: true, value: 'complete' });
+  Object.defineProperty(window.document, 'readyState', { configurable: true, value: options.state ?? 'complete' });
+  // jsdom's own `load` comes at any time; a test sends the page's itself.
+  await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
   window.AudioContext = FakeAudioContext;
   window.webkitAudioContext = FakeAudioContext;
   window.console.warn = (...args) => warnings.push(args);
 
   if (options.withoutBody) window.document.body.remove();
+  if (options.withoutRoot) window.document.documentElement.remove();
 
   const media = window.document.getElementById('media');
   if (media) {
@@ -274,6 +396,7 @@ async function createContentHarness(options = {}) {
   let lastTimer = 0;
   let timeSkipped = 0;
   const pageTime = () => performance.now() + timeSkipped;
+  Object.defineProperty(window.performance, 'now', { configurable: true, value: pageTime });
   function addTimer(callback, delay, args, repeats) {
     const id = ++lastTimer;
     const start = () => {
@@ -293,7 +416,9 @@ async function createContentHarness(options = {}) {
     timers.delete(id);
   }
   window.setTimeout = (callback, delay = 0, ...args) => addTimer(callback, delay, args, false);
-  window.setInterval = (callback, delay = 0, ...args) => addTimer(callback, delay, args, true);
+  // The engine's check on the extension is the only one that repeats.
+  let bridgeTimer = null;
+  window.setInterval = (callback, delay = 0, ...args) => (bridgeTimer = addTimer(callback, delay, args, true));
   window.clearTimeout = removeTimer;
   window.clearInterval = removeTimer;
 
@@ -353,9 +478,13 @@ async function createContentHarness(options = {}) {
   }
   install(options);
 
+  const injectEngine = () => window.eval(engineSource);
+
+  // `engineComesLater` leaves the engine out, for the test to inject: the tab
+  // went to this page after the engine went into the one before.
   async function inject() {
     runtimeMessage = connectExtension(installed.manifestVersion);
-    window.eval(engineSource);
+    if (!options.engineComesLater) injectEngine();
     window.eval(settingsSource);
     window.eval(installed.version === undefined ? source : releasedAs(source, installed.version));
     // Lets content.js and the engine finish their first exchange.
@@ -368,7 +497,7 @@ async function createContentHarness(options = {}) {
   async function letTimePass(ms, until = () => false) {
     const end = pageTime() + ms;
     for (;;) {
-      do await new Promise((resolve) => setTimeout(resolve, 0));
+      do await new Promise((resolve) => setImmediate(resolve));
       while (messagesOnTheWay > 0);
       if (until()) return;
       const [next] = [...timers.values()].filter(({ due }) => due <= end).sort((a, b) => a.due - b.due);
@@ -425,8 +554,10 @@ async function createContentHarness(options = {}) {
     get context() {
       return FakeAudioContext.instances[0];
     },
+    bridgeTimer: () => (timers.has(bridgeTimer) ? bridgeTimer : undefined),
     dispatch,
     dom,
+    letTimePass,
     // Turns the extension off and on again without reloading the page, or
     // installs another copy of it (with the same options as the harness):
     // the old content script stays without the extension, as in Chromium,
@@ -449,8 +580,9 @@ async function createContentHarness(options = {}) {
     turnOff,
     warnings,
     getContext: () => FakeAudioContext.instances[0],
+    injectEngine,
     window
   };
 }
 
-module.exports = { FakeAudioContext, FakeAudioNode, createContentHarness, releasedAs };
+module.exports = { FakeAudioContext, FakeAudioNode, branchesAtWork, createContentHarness, inputsOf, releasedAs };

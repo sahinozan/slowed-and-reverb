@@ -5,6 +5,7 @@ const { describe, test } = require('node:test');
 
 const {
   createBrowserApi,
+  createYouTubePage,
   dispatchRuntimeMessage,
   flushPromises
 } = require('./helpers/browser-api');
@@ -29,7 +30,8 @@ function setup(options = {}) {
     activeTab: { id: 7, url: 'https://www.youtube.com/watch?v=one' },
     ...options
   });
-  loadScript('extension/background.js', { chrome: harness.api });
+  options.beforeStart?.(harness);
+  loadScript('extension/background.js', { chrome: harness.api, ...options.timers, ...options.globals });
   return harness;
 }
 
@@ -334,6 +336,84 @@ describe('background service worker', () => {
     assert.deepEqual(updates(crossOrigin.calls)[0].message.settings, SLOWED);
   });
 
+  // A page where the effect was never used reports it as off, with every
+  // setting at its default, and that is stored as what the tab had last. The
+  // shortcut turned it on as it was, and nothing sounded different (issue #230).
+  describe('"Toggle last preset" and settings that change nothing', () => {
+    const SPOTIFY = 'https://open.spotify.com/track/example';
+    const YOUTUBE = 'https://www.youtube.com/watch?v=one';
+    const open = (url) => setup({
+      activeTab: { id: 7, url },
+      grantedOrigins: ['https://open.spotify.com/*'],
+      onTabMessage(_tabId, message) {
+        return message.type === 'GET_STATE'
+          ? { enabled: false, settings: DEFAULT_SETTINGS, blocked: false }
+          : { success: true };
+      }
+    });
+    const pageReports = async (harness, url, settings) => {
+      await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'CONTENT_STATE_CHANGED', enabled: false, settings, processingActive: false },
+        { id: 'example', tab: { id: 7, url } }
+      );
+      await flushPromises();
+    };
+    const popupSends = (harness, url, settings, enabled) => dispatchRuntimeMessage(
+      harness.events.runtimeMessage,
+      { type: 'APPLY_TO_TAB', tabId: 7, url, settings, enabled },
+      { id: 'example', url: 'chrome-extension://example/popup.html' }
+    );
+    const turnedOnWith = async (harness) => {
+      await harness.events.command.emit('toggle-effect');
+      const { message } = updates(harness.calls).at(-1);
+      assert.equal(message.enabled, true);
+      return { ...message.settings };
+    };
+
+    for (const [site, url] of [['Spotify', SPOTIFY], ['YouTube', YOUTUBE]]) {
+      test(`turns on Slowed + Reverb on ${site} after a page without the effect reported itself`, async () => {
+        const harness = open(url);
+        await pageReports(harness, url, DEFAULT_SETTINGS);
+        // The report is still stored: in a tab without a record the popup
+        // turns the effect on by itself.
+        assert.deepEqual(harness.session.data['tabState:7'], {
+          origin: new URL(url).origin,
+          enabled: false,
+          settings: DEFAULT_SETTINGS
+        });
+
+        assert.deepEqual(await turnedOnWith(harness), SLOWED);
+      });
+    }
+
+    test('turns on Slowed + Reverb when Reset Defaults was the last change before the effect went off', async () => {
+      const harness = open(YOUTUBE);
+      await popupSends(harness, YOUTUBE, { ...DEFAULT_SETTINGS, speed: 0.65 }, true);
+      await popupSends(harness, YOUTUBE, DEFAULT_SETTINGS, true);
+      await popupSends(harness, YOUTUBE, DEFAULT_SETTINGS, false);
+      assert.deepEqual(await turnedOnWith(harness), SLOWED);
+    });
+
+    test('turns a preset that was turned off back on, also after the page has reported it', async () => {
+      const nightcore = { ...DEFAULT_SETTINGS, speed: 1.2 };
+      const harness = open(SPOTIFY);
+      await popupSends(harness, SPOTIFY, nightcore, true);
+      await popupSends(harness, SPOTIFY, nightcore, false);
+      await pageReports(harness, SPOTIFY, nightcore);
+      assert.deepEqual(await turnedOnWith(harness), nightcore);
+    });
+
+    test('turns settings with a single change back on', async () => {
+      for (const change of [{ speed: 0.99 }, { width: 160 }, { eqLow: 1 }]) {
+        const settings = { ...DEFAULT_SETTINGS, ...change };
+        const harness = open(YOUTUBE);
+        await popupSends(harness, YOUTUBE, settings, false);
+        assert.deepEqual(await turnedOnWith(harness), settings);
+      }
+    });
+  });
+
   test('does nothing when the content script reports a blocked page', async () => {
     const harness = setup({
       onTabMessage(_tabId, message) {
@@ -406,7 +486,9 @@ describe('background service worker', () => {
     });
 
     test('says so too when the tab refused the change', async () => {
-      const { harness, heard } = listen({ onTabMessage: freshTab(null) });
+      const { harness, heard } = listen({
+        onTabMessage: freshTab({ success: false, blocked: true, blockReason: 'drm' })
+      });
 
       await harness.events.command.emit('toggle-nightcore');
       assert.deepEqual(heard, [{ message: { type: 'SHORTCUT_APPLIED', tabId: 7 }, changesSent: 1 }]);
@@ -807,6 +889,51 @@ describe('background service worker', () => {
     assert.equal(harness.calls.tabMessages.length, 0);
   });
 
+  // Going back to a page kept in the back/forward cache reports the effect
+  // and ends the page load at about the same time.
+  test("keeps a report's icon when a page load that began before it ends after it", async () => {
+    const harness = setup({
+      activeTab: { id: 7, url: 'https://open.spotify.com/' },
+      grantedOrigins: ['https://open.spotify.com/*'],
+      session: {
+        'tabState:7': { origin: 'https://www.youtube.com', enabled: false, settings: SLOWED }
+      }
+    });
+    // Like a browser, answer one question to the storage after another.
+    let asked = Promise.resolve();
+    for (const name of ['get', 'set']) {
+      const original = harness.session[name].bind(harness.session);
+      harness.session[name] = (...args) => {
+        asked = asked.then(flushPromises).then(() => original(...args));
+        return asked;
+      };
+    }
+
+    const loaded = harness.events.tabUpdated.emit(
+      7,
+      { status: 'complete' },
+      { id: 7, url: 'https://open.spotify.com/' }
+    );
+    await dispatchRuntimeMessage(
+      harness.events.runtimeMessage,
+      {
+        type: 'CONTENT_STATE_CHANGED',
+        enabled: true,
+        settings: SLOWED,
+        origin: 'https://open.spotify.com',
+        playerDetected: true,
+        processingActive: true
+      },
+      { id: 'example', tab: { id: 7, url: 'https://open.spotify.com/' } }
+    );
+    await loaded;
+    await asked;
+    await flushPromises();
+
+    assert.equal(harness.session.data['tabState:7'].enabled, true);
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+  });
+
   test('uses a validated reported origin when the browser omits the sender tab URL', async () => {
     const harness = setup();
     const settings = { ...DEFAULT_SETTINGS, pan: -50 };
@@ -830,6 +957,25 @@ describe('background service worker', () => {
     );
 
     assert.deepEqual({ ...recalled.settings }, settings);
+  });
+
+  // The browser otherwise holds the scripts back until the page has nearly
+  // loaded, and a shortcut would do nothing until then.
+  test('puts the scripts into the page at once, also while it loads', async () => {
+    const harness = setup({
+      async onTabMessage(_tabId, message) {
+        if (harness.calls.executeScript.length === 0) throw new Error('Receiving end does not exist.');
+        return message.type === 'GET_STATE'
+          ? { enabled: false, settings: DEFAULT_SETTINGS, blocked: false, live: false }
+          : { success: true };
+      }
+    });
+
+    await harness.events.command.emit('toggle-slowed-reverb');
+    assert.equal(updates(harness.calls).at(-1).message.settings.speed, 0.8);
+    const { executeScript } = harness.calls;
+    assert.deepEqual(executeScript.map(({ files }) => files).slice(0, 2), [['youtube-main.js'], ['settings.js', 'content.js']]);
+    assert.ok(executeScript.every(({ injectImmediately }) => injectImmediately === true));
   });
 
   test('updates the icon across tab loading and activation', async () => {
@@ -860,6 +1006,46 @@ describe('background service worker', () => {
     assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
   });
 
+  // The page can stop the effect itself, on a song it can't change.
+  test('turns the icon off when the page reports that its effect has stopped', async () => {
+    const harness = setup();
+    const iconAfterReport = async (state) => {
+      await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'CONTENT_STATE_CHANGED', settings: SLOWED, origin: 'https://www.youtube.com', ...state },
+        { tab: { id: 7, url: 'https://www.youtube.com/watch?v=one' } }
+      );
+      await flushPromises();
+      const { tabId, path } = harness.calls.icons.at(-1);
+      return [harness.calls.icons.length, tabId, path[16]];
+    };
+
+    assert.deepEqual(await iconAfterReport({ enabled: true, processingActive: true }), [1, 7, 'assets/icon16.png']);
+    assert.deepEqual(await iconAfterReport({ enabled: false, processingActive: false }), [2, 7, 'assets/icon16-off.png']);
+    assert.equal(harness.session.data['tabState:7'].enabled, false);
+  });
+
+  // Of two quick loads, the second can come between the two injections of the
+  // first. content.js is then in the new page without the audio engine, and
+  // answers, but has nothing to restore the effect with.
+  test('puts the audio engine into a loaded page that has only content.js', async () => {
+    const engineIsIn = () => harness.calls.executeScript.some(({ files }) => files.includes('youtube-main.js'));
+    const harness = setup({
+      session: {
+        'tabState:7': { origin: 'https://www.youtube.com', enabled: true, settings: SLOWED }
+      },
+      onTabMessage: () => (engineIsIn()
+        ? { enabled: true, settings: SLOWED, blocked: false }
+        : { enabled: true, settings: SLOWED, blocked: true, blockReason: 'unsupported' })
+    });
+
+    for (const status of ['loading', 'complete']) {
+      await harness.events.tabUpdated.emit(7, { status }, { url: 'https://www.youtube.com/watch?v=example' });
+    }
+    assert.equal(engineIsIn(), true);
+    assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+  });
+
   test('does not inject on navigation when a tab has no enabled state to restore', async () => {
     const harness = setup();
 
@@ -873,6 +1059,185 @@ describe('background service worker', () => {
     assert.equal(harness.calls.executeScript.length, 0);
     assert.equal(harness.calls.tabMessages.length, 0);
     assert.match(harness.calls.icons.at(-1).path[16], /icon16-off\.png$/);
+  });
+
+  // Chromium starts this script for each tab event it listens to, in any tab
+  // of any site. It may miss only events that change nothing for the user.
+  describe('listening to the tabs', () => {
+    const ALL = ['loads', 'switches', 'closes'];
+    const YOUTUBE = 'https://www.youtube.com/watch?v=example';
+    const CHROMIUM = { ServiceWorkerGlobalScope: class {} };
+    const stored = (enabled) => ({
+      'tabState:7': { origin: 'https://www.youtube.com', enabled, settings: SLOWED }
+    });
+    const settle = async () => {
+      for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    };
+    const listensTo = ({ events }) => Object.entries({
+      loads: events.tabUpdated,
+      switches: events.tabActivated,
+      closes: events.tabRemoved
+    }).filter(([, event]) => event.listeners.length > 0).map(([name]) => name);
+    // A page answers once it has the scripts, and with the effect on.
+    const begin = (options) => {
+      const harness = setup({
+        globals: CHROMIUM,
+        onTabMessage(tabId, message) {
+          const scripts = harness.calls.executeScript.filter(({ target }) => target.tabId === tabId);
+          if (!scripts.some(({ files }) => files.includes('content.js'))) {
+            throw new Error('Could not establish connection. Receiving end does not exist.');
+          }
+          return message.type === 'GET_STATE' ? { enabled: true, settings: SLOWED } : { success: true };
+        },
+        ...options
+      });
+      return harness;
+    };
+    const apply = (harness, enabled, tabId = 7) => harness.api.runtime.sendMessage({
+      type: 'APPLY_TO_TAB', tabId, url: YOUTUBE, settings: SLOWED, enabled
+    });
+    // Whether a reload puts the scripts and the icon back.
+    const reloadRestores = async (harness) => {
+      harness.calls.executeScript.length = 0;
+      for (const status of ['loading', 'complete']) {
+        await harness.events.tabUpdated.emit(7, { status }, { id: 7, url: YOUTUBE });
+      }
+      return harness.calls.executeScript.length === 2 &&
+        harness.calls.icons.at(-1).path[16].endsWith('icon16.png');
+    };
+
+    test('lasts from before the effect is stored until it is off in every tab', async () => {
+      const harness = begin();
+      await settle();
+      assert.deepEqual(listensTo(harness), []);
+
+      let whenStored;
+      const set = harness.session.set.bind(harness.session);
+      harness.session.set = (values) => {
+        whenStored ??= listensTo(harness);
+        return set(values);
+      };
+      await apply(harness, true, 7);
+      assert.deepEqual(whenStored, ALL);
+      await apply(harness, true, 8);
+      await apply(harness, false, 8);
+      await settle();
+      assert.deepEqual(listensTo(harness), ALL);
+      assert.equal(await reloadRestores(harness), true);
+
+      // Both tabs are remembered until they close. Till then a switch to one
+      // corrects its icon, should the one for "on" have come after "off".
+      await apply(harness, false, 7);
+      await settle();
+      assert.deepEqual(listensTo(harness), ['switches', 'closes']);
+      await harness.events.tabRemoved.emit(7);
+      await harness.events.tabRemoved.emit(8);
+      await settle();
+      assert.deepEqual(harness.session.data, {});
+      assert.deepEqual(listensTo(harness), []);
+    });
+
+    // The browser hands the event that starts the script only to listeners
+    // that are there by the end of the script's first run.
+    test('misses no event that starts the script', async () => {
+      const reloaded = begin({ session: stored(true) });
+      assert.equal(await reloadRestores(reloaded), true);
+      await settle();
+      assert.deepEqual(listensTo(reloaded), ALL);
+
+      const closed = begin({ session: stored(false) });
+      await closed.events.tabRemoved.emit(7);
+      await settle();
+      assert.deepEqual(closed.session.data, {});
+    });
+
+    test('goes by a change that comes while the stored states are being read', async () => {
+      const harness = begin();
+      await settle();
+      const get = harness.session.get.bind(harness.session);
+      let answer;
+      harness.session.get = async (query) => {
+        const states = await get(query);
+        if (query === null && !answer) await new Promise((resolve) => { answer = resolve; });
+        return states;
+      };
+
+      await apply(harness, false);
+      await settle();
+      await apply(harness, true);
+      await settle();
+      answer();
+      await settle();
+      assert.equal(await reloadRestores(harness), true);
+    });
+
+    // The state may be stored all the same.
+    for (const [name, end] of [
+      ['fails', () => Promise.reject(new Error('storage is gone'))],
+      ['never ends', () => new Promise(() => {})]
+    ]) {
+      test(`goes on when reading the stored states ${name}`, async () => {
+        const harness = begin({
+          session: stored(true),
+          beforeStart({ session }) {
+            const get = session.get.bind(session);
+            session.get = (query) => (query === null ? end() : get(query));
+          }
+        });
+        await settle();
+        assert.deepEqual(listensTo(harness), ALL);
+        assert.equal(await reloadRestores(harness), true);
+      });
+
+      test(`goes on when storing a state ${name}`, async () => {
+        const harness = begin();
+        await settle();
+        const set = harness.session.set.bind(harness.session);
+        harness.session.set = async (values) => {
+          harness.session.set = set;
+          await set(values);
+          return end();
+        };
+        apply(harness, true).catch(() => {});
+        await settle();
+        assert.equal(await reloadRestores(harness), true);
+
+        await apply(harness, false, 8);
+        await settle();
+        assert.equal(await reloadRestores(harness), true);
+      });
+    }
+
+    test('begins again when a state is stored later than a newer one', async () => {
+      const harness = begin();
+      await settle();
+      const set = harness.session.set.bind(harness.session);
+      let store;
+      harness.session.set = async (values) => {
+        harness.session.set = set;
+        await new Promise((resolve) => { store = resolve; });
+        return set(values);
+      };
+
+      apply(harness, true);
+      await settle();
+      await apply(harness, false, 8);
+      await settle();
+      store();
+      await settle();
+      assert.equal(await reloadRestores(harness), true);
+    });
+
+    // Firefox starts the script only for listeners that were there when it
+    // started, so one that is added again could be missed.
+    test('never ends in Firefox', async () => {
+      const harness = begin({ globals: {} });
+      await apply(harness, true);
+      await apply(harness, false);
+      await harness.events.tabRemoved.emit(7);
+      await settle();
+      assert.deepEqual(listensTo(harness), ALL);
+    });
   });
 
   test('does not record activation when applying to the page fails', async () => {
@@ -890,6 +1255,236 @@ describe('background service worker', () => {
     assert.equal(harness.local.writes.length, 0);
     assert.equal(harness.session.data['tabState:7'], undefined);
     assert.match(harness.calls.icons.at(-1).path[16], /icon16-off\.png$/);
+  });
+
+  // What the popup sends while a control moves.
+  const change = (harness, speed, enabled = true) => harness.api.runtime.sendMessage({
+    type: 'APPLY_TO_TAB',
+    tabId: 7,
+    url: 'https://www.youtube.com/watch?v=one',
+    settings: { ...DEFAULT_SETTINGS, speed },
+    enabled
+  });
+  const speeds = (page) => page.changes.map(({ settings }) => settings.speed);
+
+  describe('putting the scripts into a page', () => {
+    test('happens once, however many changes follow', async () => {
+      const page = createYouTubePage();
+      const harness = setup({ page });
+
+      for (const speed of [0.9, 0.8, 0.7]) await change(harness, speed);
+
+      // The engine and content.js, for the first change.
+      assert.equal(harness.calls.executeScript.length, 2);
+      assert.deepEqual(speeds(page), [0.9, 0.8, 0.7]);
+    });
+
+    test('happens again once the page has loaded anew', async () => {
+      const page = createYouTubePage();
+      const harness = setup({ page });
+
+      await change(harness, 0.9);
+      page.load();
+      assert.equal((await change(harness, 0.8)).success, true);
+      assert.equal(harness.calls.executeScript.length, 4);
+      assert.deepEqual(speeds(page), [0.9, 0.8]);
+    });
+
+    for (const [name, missing] of [
+      // Firefox removes content.js when the extension is turned off, and the
+      // engine stays. Chromium's stays too, but can no longer be reached.
+      ['content.js is missing next to the engine', { engine: true }],
+      // The page changed between the two scripts.
+      ['the engine is missing next to content.js', { bridge: true }]
+    ]) {
+      test(`happens when ${name}`, async () => {
+        const page = createYouTubePage(missing);
+        const harness = setup({ page });
+
+        assert.equal((await change(harness, 0.8)).success, true);
+        assert.deepEqual(speeds(page), [0.8]);
+      });
+    }
+
+    test('fails on a page the browser keeps the extension out of', async () => {
+      const page = createYouTubePage({ accessible: false });
+      const harness = setup({ page });
+
+      const answer = await change(harness, 0.8);
+      assert.equal(answer.success, false);
+      assert.equal(answer.blockReason, 'unsupported');
+      assert.equal(harness.session.data['tabState:7'], undefined);
+    });
+
+    describe("in Firefox, where access to YouTube can be taken away while content.js still answers", () => {
+      const firefox = {
+        manifest: { optional_host_permissions: ['https://open.spotify.com/*', 'https://www.youtube.com/*'] },
+        grantedOrigins: ['https://www.youtube.com/*']
+      };
+
+      test('no further change reaches the page', async () => {
+        const page = createYouTubePage();
+        const harness = setup({ ...firefox, page });
+        await change(harness, 0.9);
+        await change(harness, 0.8);
+        assert.equal(harness.calls.executeScript.length, 2);
+
+        harness.grantedOrigins.clear();
+        page.accessible = false;
+        assert.equal((await change(harness, 0.7)).success, false);
+        assert.deepEqual(speeds(page), [0.9, 0.8]);
+        assert.equal(page.icon, 'off');
+      });
+
+      test("a change still does with the tab's own access, from the click or the shortcut", async () => {
+        const page = createYouTubePage();
+        const harness = setup({ ...firefox, grantedOrigins: [], page });
+
+        assert.equal((await change(harness, 0.9)).success, true);
+        assert.equal((await change(harness, 0.8)).success, true);
+        assert.deepEqual(speeds(page), [0.9, 0.8]);
+      });
+    });
+  });
+
+  // The page keeps the icon the browser shows; harness.calls.icons, what was
+  // asked for. The second after which the page is asked for its icon is over
+  // when a test says so.
+  describe('the toolbar icon', () => {
+    const start = (options) => {
+      const waiting = [];
+      const harness = setup({
+        ...options,
+        timers: { setTimeout: (callback) => waiting.push(callback) }
+      });
+      const secondOver = async () => {
+        for (const callback of waiting.splice(0)) await callback();
+      };
+      const icons = () => harness.calls.icons.map(({ path }) => (path[16].includes('-off') ? 'off' : 'on'));
+      return { harness, icons, secondOver };
+    };
+    const load = (harness, status) => harness.events.tabUpdated.emit(
+      7, { status }, { url: 'https://www.youtube.com/watch?v=one' }
+    );
+
+    test('is set for the first change of a drag, and once more a second later', async () => {
+      const page = createYouTubePage();
+      const { harness, icons, secondOver } = start({ page });
+
+      for (const speed of [0.9, 0.8, 0.7]) await change(harness, speed);
+      assert.deepEqual(icons(), ['on']);
+      await secondOver();
+      assert.deepEqual(icons(), ['on', 'on']);
+      await secondOver();
+      assert.deepEqual(icons(), ['on', 'on']);
+    });
+
+    test('is set at once by each change that turns the effect on or off', async () => {
+      const page = createYouTubePage();
+      const { harness, icons } = start({ page });
+
+      await change(harness, 0.9);
+      await change(harness, 0.9, false);
+      await change(harness, 0.8);
+      assert.deepEqual(icons(), ['on', 'off', 'on']);
+    });
+
+    test('is left to the first change on Spotify too, where the page reports each one as well', async () => {
+      const url = 'https://open.spotify.com/track/example';
+      const { harness, icons } = start({
+        activeTab: { id: 7, url },
+        grantedOrigins: ['https://open.spotify.com/*'],
+        async onTabMessage(_tabId, message) {
+          if (message.type === 'GET_STATE') return { enabled: true, processingActive: true };
+          await dispatchRuntimeMessage(
+            harness.events.runtimeMessage,
+            { ...message, type: 'CONTENT_STATE_CHANGED', processingActive: true },
+            { tab: { id: 7, url } }
+          );
+          return { success: true, processingActive: true };
+        }
+      });
+
+      for (const speed of [0.9, 0.8, 0.7]) {
+        await harness.api.runtime.sendMessage({
+          type: 'APPLY_TO_TAB', tabId: 7, url, settings: { ...DEFAULT_SETTINGS, speed }, enabled: true
+        });
+      }
+      assert.deepEqual(icons(), ['on']);
+      assert.equal(harness.session.data['tabState:7'].settings.speed, 0.7);
+    });
+
+    // Whatever takes the icon away or gets in its way during a drag, with or
+    // without word of it, the tab has the right one a second later.
+    for (const [name, happens, expected] of [
+      ['the browser refused the first one', ({ page }) => { page.icon = 'off'; }, 'on'],
+      ['the page has gone, and nothing said so', ({ page }) => page.load(), 'off'],
+      ['the page has loaded again with the effect, and nothing said so', ({ page }) => {
+        page.load();
+        Object.assign(page, { engine: true, bridge: true, enabled: true });
+      }, 'on'],
+      ['the page has loaded again, and only the start of it was heard', async ({ page, harness }) => {
+        page.load();
+        await load(harness, 'loading');
+      }, 'off'],
+      ['the popup has found the page out of reach', async ({ page, harness }) => {
+        page.bridge = false;
+        await harness.api.runtime.sendMessage({ type: 'SET_TAB_ICON', tabId: 7, enabled: false });
+        await flushPromises();
+      }, 'off']
+    ]) {
+      test(`is right a second later when ${name}`, async () => {
+        const page = createYouTubePage();
+        const { harness, secondOver } = start({ page });
+        for (const speed of [0.9, 0.8]) await change(harness, speed);
+
+        await happens({ page, harness });
+        await secondOver();
+        assert.equal(page.icon, expected);
+
+        // And the next change sets it as the first one did.
+        await change(harness, 0.7);
+        assert.equal(page.icon, 'on');
+      });
+    }
+
+    test('is set at once by the first change after a load', async () => {
+      const page = createYouTubePage();
+      const { harness } = start({ page });
+      await change(harness, 0.9);
+
+      page.load();
+      await load(harness, 'loading');
+      await change(harness, 0.8);
+      assert.equal(page.icon, 'on');
+    });
+
+    test('goes by a change that comes while the page is asked', async () => {
+      const page = createYouTubePage();
+      const { harness, secondOver } = start({ page });
+      for (const speed of [0.9, 0.8]) await change(harness, speed);
+
+      const { answer } = page;
+      page.answer = async (message) => {
+        const said = answer(message);
+        if (message.type === 'GET_STATE') await change(harness, 0.8, false);
+        return said;
+      };
+      await secondOver();
+      assert.equal(page.icon, 'off');
+    });
+
+    test('is not set for a page that asks as the popup does', async () => {
+      const { harness, icons } = start({ page: createYouTubePage() });
+
+      await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'SET_TAB_ICON', tabId: 7, enabled: true },
+        { id: 'example', tab: { id: 7, url: 'https://www.youtube.com/watch?v=one' } }
+      );
+      await flushPromises();
+      assert.deepEqual(icons(), []);
+    });
   });
 
   test('serializes rapid applies and preserves the newest settings', async () => {

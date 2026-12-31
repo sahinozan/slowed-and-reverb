@@ -187,6 +187,15 @@ const STATES = [
     controls: BASIC_CONTROLS
   },
   {
+    title: 'a page still loading, with no player yet',
+    mock: { theme: 'midnight', settings: SLOWED, loading: true, tab: { pending: true, playerDetected: false } },
+    shows: async (page) => {
+      await expectBanner(page, 'This page is still loading.');
+      await expect(page.locator('#power-toggle')).toBeEnabled();
+    },
+    controls: BASIC_CONTROLS
+  },
+  {
     title: 'waiting for a song on the Advanced tab with the pitch warning',
     mock: { settings: { ...SLOWED, keepPitch: true }, tab: { pending: true, playerDetected: false } },
     open: clickTab('#effect-tab-advanced'),
@@ -385,7 +394,8 @@ test.afterAll(async () => {
 // Opens the popup page with the stub API. The window is wider and taller than
 // any popup, so the page lays out at its natural size.
 // With `clock`, the page's timers can be moved on by the test (page.clock).
-async function openPopup(browser, browserName, baseUrl, mock, { clock = false } = {}) {
+// `init` runs in the page after the stub API is there and before the popup.
+async function openPopup(browser, browserName, baseUrl, mock, { clock = false, init } = {}) {
   const context = await browser.newContext({ viewport: { width: 800, height: 1000 } });
   const page = await context.newPage();
   if (clock) await page.clock.install();
@@ -397,8 +407,56 @@ async function openPopup(browser, browserName, baseUrl, mock, { clock = false } 
     firefox: browserName === 'firefox',
     ...mock
   });
+  if (init) await page.addInitScript(init);
   await page.goto(`${baseUrl}/popup.html`);
   return { context, page, errors };
+}
+
+// Opens the popup with its stored theme held back, so that it settles in Glow,
+// then lets the theme through and hands the page to `check`, with the fades
+// that have started since in `window.fades`. Only those are because of the
+// theme: Firefox can work out styles before popup.css has come, as when a
+// trace takes a picture then, and everything then fades to the stylesheet's
+// look. The theme's fades last a minute, so that one on a slider's thumb,
+// which no event tells of, is still seen in a picture.
+async function withStoredTheme(browser, browserName, baseUrl, mock, check) {
+  const { context, page, errors } = await openPopup(browser, browserName, baseUrl, { settings: SLOWED, ...mock }, {
+    init: () => {
+      document.addEventListener('transitionrun', ({ target, pseudoElement, propertyName }) => {
+        window.fades?.push(`${target.id || target.className}${pseudoElement} ${propertyName}`);
+      }, true);
+      const { local } = window.chrome.storage;
+      const get = local.get;
+      const held = new Promise((resolve) => { window.letThemeThrough = resolve; });
+      local.get = async (keys) => {
+        const stored = await get(keys);
+        if (Object.hasOwn(keys, 'uiTheme')) await held;
+        return stored;
+      };
+    }
+  });
+  // A fade that starts in one frame is told of in the next.
+  const twoFrames = () => page.evaluate(() =>
+    new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  try {
+    if (mock.answers !== 'held') await page.waitForFunction(() => !document.body.classList.contains('booting'));
+    await expect(page.locator('.container'), "setup: the popup has the stylesheet's Glow")
+      .toHaveCSS('background-color', 'rgb(15, 3, 8)');
+    await twoFrames();
+    await page.evaluate(() => {
+      for (const { style } of document.styleSheets[0].cssRules) {
+        if (parseFloat(style?.transitionDuration) > 0) style.transitionDuration = '60s';
+      }
+      window.fades = [];
+      window.letThemeThrough();
+    });
+    await expect(page.locator(`.theme-option[data-theme="${mock.theme}"]`)).toHaveClass(/active/);
+    await twoFrames();
+    await check(page);
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
 }
 
 // How long the popup waits for a page's answer (popup.js).
@@ -479,6 +537,22 @@ test.describe('popup layout', () => {
       await context.close();
     }
   });
+
+  for (const theme of ['pink', 'midnight', 'paper', 'frost']) {
+    test(`opens in ${theme} without fading over from Glow`, async ({ browser, browserName }) => {
+      await withStoredTheme(browser, browserName, server.baseUrl, { theme }, async (page) => {
+        expect(await page.evaluate(() => window.fades)).toEqual([]);
+
+        const slider = page.locator('#reverb-slider');
+        const shown = await slider.screenshot();
+        await page.addStyleTag({ content: `
+          input[type="range"][id]::-webkit-slider-thumb { transition: none !important; }
+          input[type="range"][id]::-moz-range-thumb { transition: none !important; }
+        ` });
+        expect(shown.equals(await slider.screenshot()), "the slider's thumb has its final color").toBe(true);
+      });
+    });
+  }
 
   // The page must run its engine's branch of popup.css, or Gecko renders the
   // same CSS as Chromium and this suite tests one engine twice.
@@ -753,6 +827,18 @@ test.describe("the controls before the tab's first answer", () => {
       expect(held, `Tab press ${presses + 1} reached a held control`).toBe(false);
     }
   };
+
+  // Only the stored theme comes at once. The themes can be used meanwhile, and
+  // one picked then fades as always.
+  test('leave the themes alone, which fade when one is picked', async ({ browser, browserName }) => {
+    await withStoredTheme(browser, browserName, patient.baseUrl, { theme: 'paper', answers: 'held' }, async (page) => {
+      await page.locator('#theme-picker-btn').click();
+      await page.evaluate(() => { window.fades = []; });
+      await page.locator('.theme-option[data-theme="frost"]').click();
+      await expect.poll(() => page.evaluate(() => window.fades)).toContain('reset-btn background-color');
+      expect(await page.evaluate(() => document.body.classList.contains('booting')), 'the popup still waits for the tab').toBe(true);
+    });
+  });
 
   test('take no click and no key, and work once it has come', async ({ browser, browserName }) => {
     await withHeldPopup(browser, browserName, patient.baseUrl, async (page) => {

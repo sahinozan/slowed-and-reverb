@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
-const { dispatchRuntimeMessage, flushPromises } = require('./helpers/browser-api');
+const { createYouTubePage, dispatchRuntimeMessage, flushPromises } = require('./helpers/browser-api');
 const { createPopupHarness } = require('./helpers/popup-harness');
 
 const DEFAULT_SETTINGS = {
@@ -173,6 +173,34 @@ describe('popup behavior', () => {
     assert.equal(audioUpdates(harness).at(-1).message.enabled, true);
     assert.equal(audioUpdates(harness).at(-1).message.settings.speed, 0.8);
     assert.equal(harness.session.data['tabState:9'].enabled, true);
+  });
+
+  // The browser otherwise holds the scripts back until the page has nearly
+  // loaded, and the popup waits with them.
+  test('puts the scripts into the page at once, also while it loads', async (t) => {
+    // A page answers nothing before the scripts are in it.
+    let injected = false;
+    const harness = await createPopupHarness({
+      beforeLoad(window) {
+        const { scripting } = window.chrome;
+        const inject = scripting.executeScript;
+        scripting.executeScript = async (details) => {
+          await inject(details);
+          injected = true;
+        };
+      },
+      async onTabMessage(_tabId, message) {
+        if (!injected) throw new Error('Receiving end does not exist.');
+        return message.type === 'GET_STATE'
+          ? { enabled: true, settings: SLOWED, blocked: false, live: false }
+          : { success: true };
+      }
+    });
+    t.after(() => close(harness));
+
+    const { executeScript } = harness.calls;
+    assert.deepEqual(executeScript.map(({ files }) => files).slice(0, 2), [['youtube-main.js'], ['settings.js', 'content.js']]);
+    assert.ok(executeScript.every(({ injectImmediately }) => injectImmediately === true));
   });
 
   test('resets to the defaults and keeps a playing effect on', async (t) => {
@@ -697,6 +725,70 @@ describe('popup behavior', () => {
     assert.equal(document.getElementById('power-toggle').checked, false);
     assert.equal(document.getElementById('power-toggle').disabled, true);
     assert.equal(audioUpdates(harness).length, 0);
+  });
+
+  test('has the background script set the icon, so that a later change sets it right', async (t) => {
+    const page = createYouTubePage({ engine: true, bridge: true, enabled: true, settings: SLOWED });
+    const harness = await createPopupHarness({ page });
+    t.after(() => close(harness));
+    const document = harness.window.document;
+    const asked = () => harness.calls.runtimeMessages.filter(({ type }) => type === 'SET_TAB_ICON');
+    assert.deepEqual(asked(), [{ type: 'SET_TAB_ICON', tabId: 9, enabled: true }]);
+    assert.equal(page.icon, 'on');
+
+    // The page can't be reached for a moment, so the popup turns the icon off.
+    Object.assign(page, { bridge: false, accessible: false });
+    const shortcut = () => dispatchRuntimeMessage(
+      harness.events.runtimeMessage, { type: 'SHORTCUT_APPLIED', tabId: 9 }, { id: 'example' }
+    );
+    await shortcut();
+    for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    assert.equal(document.getElementById('power-toggle').disabled, true);
+    assert.equal(page.icon, 'off');
+
+    Object.assign(page, { bridge: true, accessible: true });
+    await shortcut();
+    for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    document.querySelector('[data-preset="nightcore"]').click();
+    for (let attempt = 0; attempt < 8; attempt++) await flushPromises();
+    assert.equal(page.enabled, true);
+    assert.equal(page.icon, 'on');
+  });
+
+  test('sends an equalizer handle only when its value changes', async (t) => {
+    const page = createYouTubePage({ engine: true, bridge: true, enabled: true, settings: DEFAULT_SETTINGS });
+    const harness = await createPopupHarness({ page });
+    t.after(() => close(harness));
+    const { document, MouseEvent } = harness.window;
+    const handle = document.getElementById('eq-handle-low');
+    // jsdom has no layout: a point of the screen is the same point of the curve.
+    Object.assign(document.getElementById('eq-curve'), {
+      createSVGPoint: () => ({ matrixTransform() { return this; } }),
+      getScreenCTM: () => ({ inverse() {} })
+    });
+    handle.setPointerCapture = () => {};
+    const pointer = async (type, clientY) => {
+      handle.dispatchEvent(new MouseEvent(type, { clientY, bubbles: true }));
+      await flushPromises();
+      await flushPromises();
+    };
+
+    // 0 dB is at 42 and a dB is 2.8 high. 28 moves go up from 0 to +3.
+    await pointer('pointerdown', 42);
+    for (let step = 1; step <= 28; step++) await pointer('pointermove', 42 - step * 0.3);
+    await pointer('pointerup', 33.6);
+    assert.deepEqual(page.changes.map(({ settings }) => settings.eqLow), [1, 2, 3]);
+
+    // With the effect off, a handle turns it on also where it already is.
+    document.getElementById('power-toggle').click();
+    await flushPromises();
+    await flushPromises();
+    assert.equal(page.enabled, false);
+    await pointer('pointerdown', 33.6);
+    await pointer('pointerup', 33.6);
+    assert.equal(page.enabled, true);
+    assert.equal(page.changes.length, 5);
+    assert.equal(page.changes.at(-1).settings.eqLow, 3);
   });
 
   test('opens with the last preset label before the tab answers', async (t) => {
@@ -2627,10 +2719,9 @@ describe('popup behavior', () => {
     });
 
     // A page that is still loading has not stopped responding: the scripts
-    // a look puts into it wait for it to load, and a reload would only
-    // start the loading again (issue #183). The popup asks the browser
-    // which it is once, when the look's time is up, and follows the tab's
-    // loading no further.
+    // a look puts into it wait for the first of its HTML, or it is busy, and
+    // a reload would only start the loading again (issue #183). The popup
+    // asks the browser which it is when the look's time is up.
     describe('on a page that is still loading', () => {
       const LOADING = 'This page is still loading.';
       const WATCH = 'https://www.youtube.com/watch?v=example';
@@ -2787,6 +2878,104 @@ describe('popup behavior', () => {
         assert.equal(asked, 0);
         assert.equal(banner(harness), null);
         assert.equal(shown(harness).panel, NOT_RESPONDING);
+      });
+
+      // The scripts go into a page while it loads, so the popup can be used
+      // before there is a player. What it says then holds until the page has
+      // loaded, which the browser tells it.
+      const PLAY = 'Play a song to start the effects.';
+      const WAITING = { enabled: true, settings: SLOWED, playerDetected: false, processingActive: false, pending: true };
+      const openLoading = async (t, tab, options = {}) => {
+        const activeTab = { id: 9, url: WATCH, status: 'loading' };
+        const { harness } = await open(t, tab, { activeTab, ...options });
+        const goes = async (status, tabId = 9) => {
+          if (tabId === 9) activeTab.status = status;
+          await harness.events.tabUpdated.emit(tabId, { status }, { ...activeTab, id: tabId });
+          await settle();
+        };
+        return { harness, goes };
+      };
+
+      test('can be used while the page loads, and asks for a song only once it has loaded', async (t) => {
+        const tab = fakeTab(WAITING);
+        tab.changeAnswer = { success: true, playerDetected: false, processingActive: false, pending: true };
+        const { harness, goes } = await openLoading(t, tab);
+        assert.equal(banner(harness), LOADING);
+        assert.equal(shown(harness).usable, true);
+
+        // The answer to a change says no more about the page.
+        harness.window.document.getElementById('speed-up-btn').click();
+        await settle();
+        assert.equal(audioUpdates(harness).at(-1).message.settings.speed, 0.81);
+        assert.equal(banner(harness), LOADING);
+
+        await goes('complete', 12);
+        assert.equal(banner(harness), LOADING);
+        await goes('complete');
+        assert.equal(banner(harness), PLAY);
+        assert.equal(shown(harness).usable, true);
+        assert.equal(shown(harness).speed, '0.81');
+      });
+
+      test('turns the speed off when the player that comes is a live stream', async (t) => {
+        const tab = fakeTab(WAITING);
+        const { harness } = await openLoading(t, tab);
+        const { document } = harness.window;
+        assert.equal(document.getElementById('speed-slider').disabled, false);
+
+        Object.assign(tab.state, { live: true, playerDetected: true, processingActive: true, pending: false });
+        await dispatchRuntimeMessage(
+          harness.events.runtimeMessage,
+          { type: 'CONTENT_STATE_CHANGED', enabled: true, settings: SLOWED, origin: 'https://www.youtube.com', playerDetected: true, processingActive: true },
+          { id: harness.api.runtime.id, tab: { id: 9, url: WATCH } }
+        );
+        await settle();
+        assert.equal(banner(harness), null);
+        assert.equal(document.getElementById('speed-slider').disabled, true);
+        assert.equal(document.getElementById('speed-value').textContent, '(unavailable while live)');
+        assert.equal(presetBar(harness).label, 'Current Preset: Custom');
+      });
+
+      test("says that the page is loading when it can't be reached yet, and looks again once it has loaded", async (t) => {
+        const tab = fakeTab({ blocked: true, blockReason: 'unsupported' });
+        const { harness, goes } = await openLoading(t, tab);
+        assert.equal(banner(harness), LOADING);
+        assert.equal(shown(harness).panel, null);
+        assert.equal(shown(harness).usable, false);
+
+        Object.assign(tab.state, { enabled: true, settings: SLOWED, blocked: false, blockReason: null });
+        await goes('complete');
+        assert.equal(banner(harness), null);
+        assert.equal(shown(harness).usable, true);
+        assert.equal(shown(harness).speed, '0.80');
+      });
+
+      test("offers the reload when a page that has loaded still can't be reached", async (t) => {
+        const tab = fakeTab({ blocked: true, blockReason: 'unsupported' });
+        const { harness, goes } = await openLoading(t, tab);
+        await goes('complete');
+        assert.equal(banner(harness), null);
+        assert.equal(shown(harness).panel, "The effects can't start on this page. Reloading it usually fixes this.");
+      });
+
+      // A page can send the browser on to another one as it loads. Nothing
+      // answers in that one until the scripts are put into it too.
+      test('looks again when another page has taken the place of the one it asked', async (t) => {
+        const tab = fakeTab(WAITING);
+        const { harness, goes } = await openLoading(t, tab);
+        assert.equal(banner(harness), LOADING);
+
+        const answer = harness.api.tabs.sendMessage;
+        const injected = harness.calls.executeScript.length;
+        harness.api.tabs.sendMessage = async (...args) => {
+          if (harness.calls.executeScript.length === injected) throw new Error('Receiving end does not exist.');
+          return answer(...args);
+        };
+        Object.assign(tab.state, { settings: { ...SLOWED, speed: 1.2 }, playerDetected: true, processingActive: true, pending: false });
+        await goes('complete');
+        assert.equal(banner(harness), null);
+        assert.equal(shown(harness).usable, true);
+        assert.equal(shown(harness).speed, '1.20');
       });
     });
   });
