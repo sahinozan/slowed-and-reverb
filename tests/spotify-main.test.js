@@ -2,10 +2,12 @@
 
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const { performance } = require('node:perf_hooks');
 const { afterEach, describe, test } = require('node:test');
 const { JSDOM } = require('jsdom');
 
-const { FakeAudioContext } = require('./helpers/content-harness');
+const { FakeAudioContext, branchesAtWork, inputsOf } = require('./helpers/content-harness');
+const { waitFor } = require('./helpers/browser-api');
 const { root } = require('./helpers/load-script');
 
 const SETTINGS = {
@@ -22,7 +24,7 @@ const SETTINGS = {
 };
 
 // What the engine of the current test still has to do; see setup().
-let engineWork = { timers: new Set(), rateReports: 0, delays: [] };
+let engineWork = { timers: new Set(), rateReports: 0, delays: [], long: new Map(), now: 0 };
 // Closed after each test, including one that fails before closing its own:
 // the bridge in setup() keeps answering, so the engine's check would keep
 // running and the test process would never end.
@@ -36,6 +38,7 @@ const openWindows = new Set();
 // second passes on the audio clock, unless the test keeps it still, so the
 // fades complete. Since this would wait out a longer delay too, it checks
 // that every change the engine planned, a replanned one too, waited 40 ms.
+// (The task the reverb is built in has no delay and isn't one of them.)
 async function settle(advance = 1) {
   const deadline = Date.now() + 2000;
   do {
@@ -66,6 +69,7 @@ function largestStep(param, from, to) {
 
 function setup(options = {}) {
   FakeAudioContext.instances = [];
+  FakeAudioContext.sampleRate = 20;
   FakeAudioContext.mediaSourceError = options.mediaSourceError ?? null;
   const dom = new JSDOM('<!doctype html><body></body>', {
     url: 'https://open.spotify.com/',
@@ -92,22 +96,57 @@ function setup(options = {}) {
   // speed jsdom has yet to report. The engine keeps the player's setter from
   // when it loads, so it uses this one. Since settle() waits for any timer,
   // the delays the engine asks for are kept for it and for tests to check.
-  const work = { timers: new Set(), rateReports: 0, delays: [] };
+  // One of a second or more ends only when a test lets time pass.
+  const work = { timers: new Set(), rateReports: 0, delays: [], long: new Map(), now: 0 };
   engineWork = work;
   const { setTimeout: windowSetTimeout, clearTimeout: windowClearTimeout } = window;
   window.setTimeout = (callback, delay, ...args) => {
+    if (delay >= 1000) {
+      const long = {};
+      work.long.set(long, { delay, due: work.now + delay, callback });
+      return long;
+    }
     const id = windowSetTimeout(() => {
       work.timers.delete(id);
       callback(...args);
     }, delay);
     work.timers.add(id);
-    work.delays.push(delay);
+    if (delay !== 0) work.delays.push(delay);
     return id;
   };
   window.clearTimeout = (id) => {
+    if (work.long.delete(id)) return;
     work.timers.delete(id);
     windowClearTimeout(id);
   };
+  // The check on the bridge runs by itself, and as often as it is due in the
+  // time a test lets pass. The page's clock goes with them.
+  const windowSetInterval = window.setInterval;
+  window.setInterval = (callback, every) => {
+    const id = windowSetInterval(callback, every);
+    work.long.set(id, { due: work.now + every, callback, every });
+    return id;
+  };
+  const windowClearInterval = window.clearInterval;
+  window.clearInterval = (id) => {
+    work.long.delete(id);
+    windowClearInterval(id);
+  };
+  Object.defineProperty(window.performance, 'now', { configurable: true, value: () => performance.now() + work.now });
+  async function letTimePass(ms) {
+    const end = work.now + ms;
+    for (;;) {
+      await new Promise((resolve) => setImmediate(resolve));
+      const [next] = [...work.long].filter(([, { due }]) => due <= end).sort(([, a], [, b]) => a.due - b.due);
+      if (!next) break;
+      const [id, timer] = next;
+      work.now = timer.due;
+      if (timer.every) timer.due += timer.every;
+      else work.long.delete(id);
+      timer.callback();
+    }
+    work.now = end;
+  }
   const playbackRate = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate');
   Object.defineProperty(window.HTMLMediaElement.prototype, 'playbackRate', {
     ...playbackRate,
@@ -144,7 +183,12 @@ function setup(options = {}) {
     );
   }
 
-  return { apply, dom, media, statusMessages, timerDelays: work.delays, warnings, window };
+  // As in a tab hidden for long, where the check on the bridge comes too late.
+  function stopChecks() {
+    for (const [id, { every }] of work.long) if (every) window.clearInterval(id);
+  }
+
+  return { apply, dom, letTimePass, media, stopChecks, statusMessages, timerDelays: work.delays, warnings, window };
 }
 
 const FIREFOX_USER_AGENT = 'Mozilla/5.0 (Macintosh; rv:158.0) Gecko/20100101 Firefox/158.0';
@@ -154,6 +198,29 @@ function outputGains(context) {
   return context.gains.filter((node) =>
     node.connections.some(({ target }) => target === context.destination)
   );
+}
+
+// Runs the engine's timers and the audio clock together, a millisecond at a
+// time, so what is heard doesn't depend on how busy the machine is. `during`
+// is called each millisecond with the time since the start; the result is
+// how loud the unchanged path and the effect were at each.
+function runClock(harness, milliseconds, during) {
+  const { window } = harness;
+  const windowSetTimeout = window.setTimeout;
+  const context = () => FakeAudioContext.instances[0];
+  const start = context()?.currentTime ?? 0;
+  const timers = [];
+  const heard = [];
+  let now = 0;
+  window.setTimeout = (callback, delay) => timers.push({ callback, at: now + delay });
+  for (; now < milliseconds; now++) {
+    if (context()) context().currentTime = start + now / 1000;
+    for (const timer of timers.filter(({ at }) => at === now)) timer.callback();
+    during(now);
+    heard.push(outputGains(context()).map(({ gain }) => gain.valueAt(context().currentTime)));
+  }
+  window.setTimeout = windowSetTimeout;
+  return heard;
 }
 
 describe('Spotify main-world audio engine', () => {
@@ -302,6 +369,184 @@ describe('Spotify main-world audio engine', () => {
     harness.dom.window.close();
   });
 
+  // The reverb and the saturation are most of what the graph costs, also at
+  // 0, so each is in the graph only from its first use in a song.
+  const PLAIN = { ...SETTINGS, reverb: 0, saturation: 0 };
+  const NEITHER = { reverb: 0, impulse: false, saturation: 0, echo: 2 };
+  const SATURATION = { ...NEITHER, saturation: 1 };
+  const BOTH = { ...SATURATION, reverb: 1, impulse: true };
+  // Out of the graph, with nothing to build when it is used again.
+  const RESTING = { ...NEITHER, impulse: true };
+  const atWork = (context = FakeAudioContext.instances[0]) => branchesAtWork(context)[0];
+
+  // A song playing with the effect on.
+  async function songWith(settings) {
+    const harness = setup();
+    harness.apply(true, settings);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const startSong = () => harness.media.dispatchEvent(new harness.window.Event('play'));
+    return { harness, startSong, context: FakeAudioContext.instances[0] };
+  }
+
+  test('never builds or feeds the reverb or the saturation for settings without them', async () => {
+    const { harness, startSong, context } = await songWith(PLAIN);
+    for (const enabled of [false, true]) {
+      harness.apply(enabled, PLAIN);
+      await settle();
+      startSong();
+      await settle();
+    }
+    assert.deepEqual(atWork(), NEITHER);
+    assert.equal(context.convolvers[0].builds, 0);
+    assert.equal(context.buffers.length, 0);
+  });
+
+  // Out of the graph, the reverb would start again without its tail.
+  test('keeps the reverb and the saturation for the rest of the song once they were used', async () => {
+    const { harness, context } = await songWith(PLAIN);
+    harness.apply(true, { ...PLAIN, saturation: 50 });
+    await settle();
+    assert.deepEqual(atWork(), SATURATION);
+    for (const [enabled, settings] of [[true, SETTINGS], [true, PLAIN], [true, SETTINGS], [false, SETTINGS], [false, PLAIN], [true, SETTINGS], [true, PLAIN], [false, PLAIN]]) {
+      harness.apply(enabled, settings);
+      await settle(60);
+      assert.deepEqual(atWork(), BOTH);
+    }
+    harness.media.dispatchEvent(new harness.window.Event('pause'));
+    await settle(60);
+    assert.deepEqual(atWork(), BOTH);
+    assert.equal(context.convolvers[0].builds, 1);
+  });
+
+  test('takes out of the graph what the settings do not use when a song starts', async () => {
+    const { harness, startSong, context } = await songWith(SETTINGS);
+    // Used, so it stays, with the tail it has.
+    startSong();
+    assert.deepEqual(atWork(), BOTH);
+
+    harness.apply(true, { ...SETTINGS, reverb: 0 });
+    await settle();
+    startSong();
+    startSong();
+    assert.deepEqual(atWork(), { ...RESTING, saturation: 1 });
+    // Back at its next use, at once and without being built again.
+    harness.apply(true);
+    assert.deepEqual(atWork(), BOTH);
+
+    harness.apply(false);
+    await settle();
+    startSong();
+    assert.deepEqual(atWork(), RESTING);
+    harness.apply(true);
+    assert.deepEqual(atWork(), BOTH);
+    await settle();
+    assert.equal(context.gains[2].gain.value, 0.35);
+    assert.equal(context.convolvers[0].builds, 1);
+  });
+
+  // Every Spotify player has a context of its own, and a context runs at the
+  // rate of the sound output it was made for. A convolver refuses an impulse
+  // response made for another rate, and the player would stay silent.
+  test('gives a player on another sound output a reverb made for its rate', async () => {
+    const harness = setup();
+    harness.apply(true);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const rates = [20, 20, 24];
+    for (const rate of rates.slice(1)) {
+      FakeAudioContext.sampleRate = rate;
+      const media = harness.window.document.createElement('audio');
+      media.dispatchEvent(new harness.window.Event('playing'));
+    }
+    const contexts = FakeAudioContext.instances;
+    await waitFor(() => contexts.every((context) => context.convolvers[0].builds > 0));
+
+    assert.deepEqual(contexts.map((context) => context.convolvers[0].buffer.sampleRate), rates);
+    assert.deepEqual(contexts.map((context) => atWork(context)), [BOTH, BOTH, BOTH]);
+    // Made once for each rate, not for each player.
+    assert.deepEqual(contexts.map((context) => context.buffers.length), [1, 0, 1]);
+  });
+
+  // In Firefox a change scheduled in the task that builds the reverb jumps
+  // (countInTask in content-harness.js).
+  test('builds the reverb in a task that schedules no change', async () => {
+    for (const enabled of [true, false]) {
+      const { harness, context } = await songWith(PLAIN);
+      harness.apply(enabled, PLAIN);
+      await settle();
+      harness.apply(true);
+      await settle();
+      assert.equal(context.convolvers[0].builds, 1);
+      assert.equal(context.changesHeldUp, 0);
+    }
+  });
+
+  test('is only without its reverb until the page has built it, however late, and builds it once', async () => {
+    const { harness, context } = await songWith(PLAIN);
+    harness.apply(true);
+    // All but the reverb itself is on its way at once.
+    assert.deepEqual(atWork(), SATURATION);
+    assert.equal(context.gains[2].gain.valueAt(context.currentTime + 1), 0.35);
+    // Turned off and on, and up and down, before it is built.
+    harness.apply(false);
+    harness.apply(true);
+    for (const reverb of [0, 10, 0, 40]) harness.apply(true, { ...SETTINGS, reverb });
+    await settle();
+    assert.deepEqual(atWork(), BOTH);
+    assert.equal(context.convolvers[0].builds, 1);
+  });
+
+  // The song itself is not to notice.
+  test('plays on without reverb when it cannot be built, and tries again at the next change', async () => {
+    const { harness, startSong, context } = await songWith({ ...PLAIN, saturation: 50 });
+    const errors = [];
+    harness.window.addEventListener('error', (event) => {
+      event.preventDefault();
+      errors.push(event.message);
+    });
+    const [convolver] = context.convolvers;
+    const equalized = context.filters.find(({ id }) => id === inputsOf(context, context.gains[1])[0]);
+    const { connect } = equalized;
+    const fails = () => {
+      throw new Error('it failed');
+    };
+    const failures = [
+      // Making the impulse response, giving it to the reverb, connecting it.
+      [() => { context.createBuffer = fails; }, () => { delete context.createBuffer; }],
+      [() => Object.defineProperty(convolver, 'buffer', { configurable: true, get: () => null, set: fails }), () => { delete convolver.buffer; }],
+      [() => { equalized.connect = fails; }, () => { equalized.connect = connect; }]
+    ];
+    const outputs = outputGains(context);
+    for (const [index, [fail, mend]] of failures.entries()) {
+      fail();
+      harness.apply(true);
+      await settle();
+      assert.equal(errors.length, index + 1);
+      assert.equal(atWork().reverb, 0);
+      assert.deepEqual(outputs.map(({ gain }) => gain.value), [0, 1]);
+      mend();
+    }
+    startSong();
+    await settle();
+    assert.equal(errors.length, failures.length);
+    assert.deepEqual(atWork(), BOTH);
+  });
+
+  // An effect fed from another node than the song would miss whatever is
+  // added to the graph between the two.
+  test('feeds the reverb, the saturation and the echo from the node that feeds the song', async () => {
+    const harness = setup();
+    harness.apply(true);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const song = inputsOf(context, context.gains[1]);
+    assert.equal(song.length, 1);
+    assert.deepEqual(inputsOf(context, context.convolvers[0]), song);
+    assert.deepEqual(inputsOf(context, context.waveShapers[0]), song);
+    assert.ok(inputsOf(context, context.delays[0]).includes(song[0]));
+  });
 
   test('carries on from a change still under way without jumping', async () => {
     const harness = setup();
@@ -636,6 +881,194 @@ describe('Spotify main-world audio engine', () => {
     harness.dom.window.close();
   });
 
+  // A podcast at a faster speed needs its pitch correction, or its voices are
+  // raised (issue #235). An effect that was never on has nothing to undo.
+  test('leaves a player alone until the effect is first on', async () => {
+    const harness = setup();
+    const { media, window } = harness;
+    media.playbackRate = 1.5;
+    harness.apply(false);
+    for (const type of ['loadedmetadata', 'play', 'playing']) media.dispatchEvent(new window.Event(type));
+    harness.apply(false, { ...SETTINGS, speed: 0.8 });
+    await settle();
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+
+    // Loading the next song sets the speed back in the browser itself, so it
+    // doesn't pass through the setter the engine puts on the player.
+    const { set } = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate');
+    set.call(media, 1);
+    await settle();
+    assert.equal(media.playbackRate, 1);
+    assert.equal(media.preservesPitch, true);
+    for (const name of ['mozPreservesPitch', 'webkitPreservesPitch']) assert.equal(media[name], undefined);
+    assert.equal(FakeAudioContext.instances.length, 0);
+
+    // That speed is also the one the player gets back.
+    harness.apply(true);
+    harness.apply(false);
+    await settle();
+    assert.equal(media.playbackRate, 1);
+
+    harness.dom.window.close();
+  });
+
+  test('gives a podcast its speed and pitch correction back when the effect is turned off', async () => {
+    for (const userAgent of [undefined, FIREFOX_USER_AGENT]) {
+      const harness = setup({ userAgent });
+      const { media } = harness;
+      media.playbackRate = 1.5;
+      media.dispatchEvent(new harness.window.Event('playing'));
+      harness.apply(true, { ...SETTINGS, keepPitch: false });
+      await settle();
+      assert.equal(media.playbackRate, SETTINGS.speed);
+      assert.equal(media.preservesPitch, false);
+      // Spotify sets the speed again every few seconds.
+      media.playbackRate = 1.5;
+      await settle();
+      assert.equal(media.playbackRate, SETTINGS.speed);
+
+      const context = FakeAudioContext.instances[0];
+      const [unchanged] = outputGains(context);
+      const off = context.currentTime;
+      harness.apply(false);
+      await settle();
+      assert.equal(media.playbackRate, 1.5);
+      assert.equal(media.preservesPitch, true);
+      assert.equal(unchanged.gain.valueAt(off + 0.07), 0);
+      assert.equal(unchanged.gain.valueAt(off + 0.2), 1);
+
+      // It is Spotify's alone again: another speed changes nothing else.
+      const later = context.currentTime;
+      media.playbackRate = 1.2;
+      await settle();
+      assert.equal(media.playbackRate, 1.2);
+      assert.equal(media.preservesPitch, true);
+      for (const time of [0.03, 0.07, 0.2]) assert.equal(unchanged.gain.valueAt(later + time), 1);
+
+      harness.dom.window.close();
+    }
+  });
+
+  // At normal speed pitch correction can't be heard, but in Chromium changing
+  // it takes a silent gap. So only the first use has one, and a player that
+  // goes on to a podcast gets its pitch correction back with the speed.
+  test('is silent at the first use in Chromium, not at the next, and corrects the pitch of a podcast after a song', async () => {
+    const harness = setup();
+    const { media } = harness;
+    const follows = { ...SETTINGS, keepPitch: false };
+    media.dispatchEvent(new harness.window.Event('playing'));
+    harness.apply(true, follows);
+    await settle();
+    const context = FakeAudioContext.instances[0];
+    const [unchanged, processed] = outputGains(context);
+    assert.equal(processed.gain.valueAt(0.07), 0);
+    assert.equal(processed.gain.valueAt(0.15), 1);
+
+    // Off and on again: the two only cross over.
+    for (const enabled of [false, true, false]) {
+      const start = context.currentTime;
+      harness.apply(enabled, follows);
+      await settle();
+      assert.equal(media.playbackRate, enabled ? SETTINGS.speed : 1);
+      for (const time of [0.03, 0.07, 0.2]) {
+        assert.ok(Math.abs(unchanged.gain.valueAt(start + time) + processed.gain.valueAt(start + time) - 1) < 1e-9);
+      }
+    }
+
+    media.playbackRate = 1.5;
+    await settle();
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+    assert.equal(unchanged.gain.value, 1);
+
+    harness.dom.window.close();
+  });
+
+  // A held arrow key or a dragged slider sends a change about every 16 ms.
+  // Each one that came while the first still waited once started the wait
+  // again, so the song stayed silent until the changes stopped.
+  test('ends the silence of the first use on time while the settings keep changing', () => {
+    const harness = setup();
+    const { media } = harness;
+    media.dispatchEvent(new harness.window.Event('playing'));
+    const settings = (time) => ({ ...SETTINGS, keepPitch: false, speed: 0.6 + time / 4000, reverb: time / 8 });
+    const speeds = [];
+    const heard = runClock(harness, 1000, (now) => {
+      if (now <= 640 && now % 16 === 0) harness.apply(true, settings(now));
+      speeds.push(media.playbackRate);
+    });
+
+    // The player changes 40 ms after the first change, to the latest speed.
+    assert.equal(speeds[39], 1);
+    assert.equal(speeds[40], settings(32).speed);
+    assert.equal(media.preservesPitch, false);
+    // Silent for its click, then back for good while the changes go on. Each
+    // of them aims the fade-in anew, so its last part takes a little longer.
+    const effect = heard.map(([, processed]) => processed);
+    assert.ok(effect.slice(0, 120).every((level) => level === 0));
+    assert.ok(effect.slice(166).every((level) => level > 0.7));
+    assert.ok(effect.at(-1) === 1);
+    assert.equal(media.playbackRate, settings(640).speed);
+    assert.equal(FakeAudioContext.instances[0].gains[2].gain.valueAt(1), 0.8 * 0.7);
+
+    harness.dom.window.close();
+  });
+
+  test('gives a podcast its own speed and pitch correction when the effect is turned off while a change waits', async () => {
+    const harness = setup();
+    const { media } = harness;
+    const follows = { ...SETTINGS, keepPitch: false };
+    media.playbackRate = 1.5;
+    media.dispatchEvent(new harness.window.Event('playing'));
+
+    // At the first use, before the effect has changed the player at all.
+    let heard = runClock(harness, 300, (now) => {
+      if (now === 0) harness.apply(true, follows);
+      if (now === 25) harness.apply(false);
+      assert.equal(media.playbackRate, 1.5);
+      assert.equal(media.preservesPitch, true);
+    });
+    assert.deepEqual(heard.at(-1), [1, 0]);
+
+    // While the effect, long on, changes its pitch mode.
+    harness.apply(true, follows);
+    await settle();
+    assert.equal(media.playbackRate, SETTINGS.speed);
+    const [unchanged, processed] = outputGains(FakeAudioContext.instances[0]);
+    heard = runClock(harness, 300, (now) => {
+      if (now === 0) harness.apply(true, { ...follows, keepPitch: true });
+      if (now !== 25) return;
+      const fades = [unchanged, processed].map(({ gain }) => gain.ramps.length);
+      harness.apply(false);
+      // The fade under way goes on as it is.
+      assert.deepEqual([unchanged, processed].map(({ gain }) => gain.ramps.length), fades);
+    });
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+    assert.deepEqual(heard[40], [0, 0]);
+    assert.deepEqual(heard[166], [1, 0]);
+
+    harness.dom.window.close();
+  });
+
+  test('gives back a podcast that only got the effect speed because its sound could not be captured', async () => {
+    const harness = setup({ mediaSourceError: new Error('protected output unavailable') });
+    const { media } = harness;
+    media.playbackRate = 1.5;
+    media.dispatchEvent(new harness.window.Event('playing'));
+    harness.apply(true, { ...SETTINGS, keepPitch: false });
+    assert.equal(media.playbackRate, SETTINGS.speed);
+    assert.equal(media.preservesPitch, false);
+
+    harness.apply(false);
+    await settle();
+    assert.equal(media.playbackRate, 1.5);
+    assert.equal(media.preservesPitch, true);
+
+    harness.dom.window.close();
+  });
+
   test('keeps Spotify speed available when its Web Audio source fails', () => {
     const error = new Error('protected output unavailable');
     const harness = setup({ mediaSourceError: error });
@@ -761,5 +1194,284 @@ describe('Spotify main-world audio engine', () => {
     await wait();
     assert.equal(harness.media.playbackRate, SETTINGS.speed);
     assert.equal(FakeAudioContext.instances.length, 1);
+  });
+
+  // The player's audio context sleeps once it hasn't played for a minute
+  // (tests/content.test.js has the same for YouTube, in more detail).
+  const MINUTE = 60_000;
+  // Until the first check after a minute.
+  const OVER_A_MINUTE = MINUTE + 1000;
+  function setPlayer(harness, state, ...events) {
+    for (const [name, value] of Object.entries(state)) {
+      Object.defineProperty(harness.media, name, { configurable: true, value });
+    }
+    for (const type of events) harness.media.dispatchEvent(new harness.window.Event(type));
+  }
+  async function playingHarness(options) {
+    const harness = setup(options);
+    harness.apply(true);
+    setPlayer(harness, { paused: false }, 'play', 'playing');
+    await settle();
+    await harness.letTimePass(1000);
+    harness.context = FakeAudioContext.instances[0];
+    return harness;
+  }
+  async function sleepingHarness() {
+    const harness = await playingHarness();
+    setPlayer(harness, { paused: true }, 'pause');
+    await harness.letTimePass(OVER_A_MINUTE);
+    assert.equal(harness.context.state, 'suspended');
+    harness.context.asked.length = 0;
+    return harness;
+  }
+
+  // What the engine asked of the context. It asks for the start of a song
+  // twice, at its play and its playing event, which counts as once.
+  function asked({ context }) {
+    return context.asked.filter((request, index) => request !== context.asked[index - 1]);
+  }
+
+  for (const [title, state, event] of [
+    ['is paused', { paused: true }, 'pause'],
+    ['has ended', { ended: true }, 'ended'],
+    ['is unloaded', { paused: true }, 'emptied']
+  ]) {
+    test(`lets the audio context sleep a minute after the song ${title}`, async () => {
+      const harness = await playingHarness();
+      setPlayer(harness, state, event);
+      await harness.letTimePass(MINUTE - 1000);
+      assert.deepEqual(asked(harness), []);
+      await harness.letTimePass(2000);
+      assert.deepEqual(asked(harness), ['suspend']);
+    });
+  }
+
+  for (const [title, state, event] of [
+    ['is only paused for a shorter time', { paused: false }, 'play'],
+    ['waits for data', { paused: false, readyState: 1 }, 'waiting']
+  ]) {
+    test(`keeps the audio context running while the song ${title}`, async () => {
+      const harness = await playingHarness();
+      setPlayer(harness, { paused: true }, 'pause');
+      await harness.letTimePass(MINUTE - 1000);
+      setPlayer(harness, state, event);
+      await harness.letTimePass(OVER_A_MINUTE);
+      assert.deepEqual(asked(harness), []);
+    });
+  }
+
+  for (const [title, options] of [
+    ['Firefox', { userAgent: FIREFOX_USER_AGENT }],
+    // Which doesn't say when the sound output fails.
+    ['an old Chromium', {}]
+  ]) test(`keeps the audio context running in ${title}`, async (t) => {
+    if (title !== 'Firefox') {
+      delete FakeAudioContext.prototype.onerror;
+      t.after(() => (FakeAudioContext.prototype.onerror = null));
+    }
+    const harness = await playingHarness(options);
+    assert.equal(harness.context.listeners.size, 0);
+    setPlayer(harness, { paused: true }, 'pause');
+    await harness.letTimePass(OVER_A_MINUTE);
+    assert.deepEqual(asked(harness), []);
+  });
+
+  // Each of these is enough by itself.
+  for (const [title, signal] of [
+    ['its play event', (harness) => setPlayer(harness, {}, 'play')],
+    ['its playing event', (harness) => setPlayer(harness, {}, 'playing')],
+    ['a click', (harness) => harness.window.document.dispatchEvent(new harness.window.Event('click'))],
+    ['no event at all', (harness) => harness.letTimePass(300)]
+  ]) {
+    test(`wakes for a song that starts, from ${title}`, async () => {
+      const harness = await sleepingHarness();
+      setPlayer(harness, { paused: false });
+      await signal(harness);
+      await settle();
+      assert.deepEqual(asked(harness), ['resume']);
+      await harness.letTimePass(OVER_A_MINUTE);
+      assert.deepEqual(asked(harness), ['resume']);
+    });
+  }
+
+  test('sleeps on through clicks and what Spotify does to a paused player', async () => {
+    const harness = await sleepingHarness();
+    for (let index = 0; index < 3; index++) {
+      harness.window.document.dispatchEvent(new harness.window.Event('click'));
+      harness.media.playbackRate = 1;
+      setPlayer(harness, {}, 'emptied', 'loadedmetadata', 'ratechange');
+    }
+    await settle();
+    assert.deepEqual(asked(harness), []);
+    assert.equal(harness.media.playbackRate, SETTINGS.speed);
+  });
+
+  test('still starts a context the browser held back at a click, with nothing playing', async () => {
+    const harness = await playingHarness();
+    setPlayer(harness, { paused: true }, 'pause');
+    harness.context.state = 'suspended';
+    await harness.letTimePass(OVER_A_MINUTE);
+    assert.deepEqual(asked(harness), []);
+    harness.window.document.dispatchEvent(new harness.window.Event('click'));
+    assert.deepEqual(asked(harness), ['resume']);
+    await settle();
+    await harness.letTimePass(OVER_A_MINUTE);
+    assert.deepEqual(asked(harness), ['resume', 'suspend']);
+  });
+
+  // A setting can put an effect into the graph while the context's clock
+  // stands still, and one it no longer uses leaves as the song wakes it.
+  test('changes which effects are at work around the sleep', async () => {
+    const harness = await sleepingHarness();
+    harness.apply(true, { ...SETTINGS, reverb: 0, saturation: 0 });
+    await settle();
+    assert.deepEqual(atWork(), BOTH);
+    assert.deepEqual(asked(harness), []);
+    setPlayer(harness, { paused: false }, 'play', 'playing');
+    await settle();
+    assert.deepEqual(asked(harness), ['resume']);
+    assert.deepEqual(atWork(), RESTING);
+
+    setPlayer(harness, { paused: true }, 'pause');
+    await harness.letTimePass(OVER_A_MINUTE);
+    assert.deepEqual(asked(harness), ['resume', 'suspend']);
+    harness.apply(true);
+    await settle();
+    assert.deepEqual(atWork(), BOTH);
+    assert.deepEqual(asked(harness), ['resume', 'suspend']);
+    setPlayer(harness, { paused: false }, 'play', 'playing');
+    await settle();
+    assert.deepEqual(asked(harness), ['resume', 'suspend', 'resume']);
+    assert.deepEqual(atWork(), BOTH);
+    assert.equal(harness.context.gains[2].gain.value, 0.35);
+    assert.deepEqual(outputGains(harness.context).map(({ gain }) => gain.value), [0, 1]);
+  });
+
+  test('never goes to sleep on a change that is still waiting', async () => {
+    const harness = await playingHarness();
+    setPlayer(harness, { paused: true }, 'pause');
+    await harness.letTimePass(MINUTE - 300);
+    harness.apply(false);
+    await settle();
+    assert.equal(harness.media.preservesPitch, false);
+    await harness.letTimePass(1000);
+    assert.deepEqual(asked(harness), []);
+    await harness.letTimePass(MINUTE);
+    assert.deepEqual(asked(harness), ['suspend']);
+  });
+
+  for (const [title, change] of [
+    ['a setting', (harness) => harness.apply(true, { ...SETTINGS, reverb: 100 })],
+    ['a change of pitch mode', (harness) => harness.apply(true, { ...SETTINGS, keepPitch: false })],
+    ['the effect turned off', (harness) => harness.apply(false)]
+  ]) {
+    test(`has ${title} in place for the next song without waking`, async () => {
+      const harness = await sleepingHarness();
+      const { context, media } = harness;
+      const outputs = outputGains(context).map(({ gain }) => gain);
+      const now = context.currentTime;
+      change(harness);
+      assert.equal(media.preservesPitch, title === 'a setting' ? SETTINGS.keepPitch : false);
+      const wet = title === 'a setting' ? 0.7 : (SETTINGS.reverb / 100) * 0.7;
+      const heard = () => {
+        for (let time = now; time < now + 0.4; time += 0.005) {
+          assert.deepEqual(outputs.map((gain) => gain.valueAt(time)), title === 'the effect turned off' ? [1, 0] : [0, 1]);
+          assert.equal(context.gains[2].gain.valueAt(time), wet);
+        }
+      };
+      await harness.letTimePass(1000);
+      await settle();
+      heard();
+      assert.deepEqual(asked(harness), []);
+
+      setPlayer(harness, { paused: false }, 'play', 'playing');
+      await settle();
+      assert.deepEqual(asked(harness), ['resume']);
+      heard();
+    });
+  }
+
+  test('leaves nothing of a silent gap behind when the sound output fails in it', async () => {
+    const harness = await playingHarness();
+    const { context } = harness;
+    const outputs = outputGains(context).map(({ gain }) => gain);
+    const changed = { ...SETTINGS, keepPitch: false };
+    harness.apply(true, changed);
+    await settle(0);
+    assert.equal(harness.media.preservesPitch, false);
+    context.listeners.get('error')();
+    harness.apply(true, changed);
+    const now = context.currentTime;
+    for (let time = now; time < now + 0.4; time += 0.005) {
+      assert.deepEqual(outputs.map((gain) => gain.valueAt(time)), [0, 1]);
+    }
+  });
+
+  test('tries a sound output that failed again, for a song and not too often', async () => {
+    const harness = await sleepingHarness();
+    const { context } = harness;
+    context.failures = 2;
+    setPlayer(harness, { paused: false }, 'play');
+    await harness.letTimePass(900);
+    assert.deepEqual(asked(harness), ['resume', 'suspend']);
+    await harness.letTimePass(400);
+    assert.deepEqual(asked(harness), ['resume', 'suspend', 'resume', 'suspend']);
+    // Nothing to try it for, until a song starts again.
+    setPlayer(harness, { paused: true }, 'pause');
+    await harness.letTimePass(5000);
+    assert.equal(asked(harness).length, 4);
+    setPlayer(harness, { paused: false }, 'play');
+    await settle();
+    assert.deepEqual(asked(harness).slice(4), ['resume']);
+    assert.equal(context.state, 'running');
+  });
+
+  test('tries a sound output that failed again without the check on the bridge', async () => {
+    const harness = await sleepingHarness();
+    harness.context.failures = 3;
+    setPlayer(harness, { paused: false }, 'play');
+    harness.stopChecks();
+    await harness.letTimePass(3500);
+    assert.equal(harness.context.failures, 0);
+    assert.equal(harness.context.state, 'running');
+  });
+
+  test('goes on looking for a song once the extension is gone, until one plays', async () => {
+    const harness = await sleepingHarness();
+    const { context, statusMessages, window } = harness;
+    window.document.addEventListener('SLOWED_REVERB_SPOTIFY_CHECK', (event) => event.stopImmediatePropagation(), true);
+    await harness.letTimePass(300);
+    const told = statusMessages.length;
+    await harness.letTimePass(5000);
+    assert.deepEqual(asked(harness), []);
+    assert.equal(statusMessages.length, told);
+    // No event says so, and the sound output fails at first.
+    context.failures = 2;
+    setPlayer(harness, { paused: false });
+    await harness.letTimePass(3000);
+    assert.equal(context.failures, 0);
+    assert.equal(context.state, 'running');
+    assert.deepEqual(outputGains(context).map(({ gain }) => gain.value), [1, 0]);
+
+    // From then on the context just runs.
+    context.asked.length = 0;
+    setPlayer(harness, { paused: true }, 'pause');
+    await harness.letTimePass(OVER_A_MINUTE);
+    assert.deepEqual(asked(harness), []);
+  });
+
+  // Whatever keeps the context from running, a song that plays gets it back
+  // without another sign from the page.
+  test('starts over after ten seconds when the browser does not answer', async () => {
+    const harness = await sleepingHarness();
+    const { context } = harness;
+    context.held = new Promise(() => {});
+    setPlayer(harness, { paused: false }, 'play');
+    await harness.letTimePass(9000);
+    assert.deepEqual(asked(harness), ['resume']);
+    context.held = null;
+    await harness.letTimePass(2000);
+    assert.deepEqual(asked(harness), ['resume', 'suspend', 'resume']);
+    assert.equal(context.state, 'running');
   });
 });

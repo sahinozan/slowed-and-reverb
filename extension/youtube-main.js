@@ -110,16 +110,40 @@
   const CAPTURE_SILENCE_SECONDS = FIREFOX ? 0.25 : 0;
 
   const HAVE_METADATA = 1;
+  const HAVE_CURRENT_DATA = 2;
   const MEDIA_SETTLE_MS = 100;
   const MAX_ACTIVE_PIPELINES = 32;
+
+  // How long nothing may have played before the engine lets the context sleep
+  // (tendAudioContext). A paused song costs as much as one that plays. The
+  // longest echo takes about 30 seconds to die away, and after 30 seconds of
+  // silence Chromium closes the sound device by itself. So by a minute
+  // nothing is cut off, and waking opens the device no more often than before.
+  const IDLE_MS = 60000;
+  // How long the engine rests before it tries a sound output that failed
+  // again, and how long it gives one that hasn't answered. Headphones can
+  // take two seconds, and Chromium waits five after the Mac has slept.
+  const RETRY_MS = 1000;
+  const START_MS = 10000;
+  // Not in Firefox: its players don't wait for the context, so the start of
+  // the next song would be lost while the sound device opens. Nor in an old
+  // Chromium, which doesn't say when the sound output has failed.
+  const SLEEPS = !FIREFOX && 'onerror' in (window.AudioContext?.prototype ?? {});
 
   let audioContext = null;
   let impulseResponse = null;
   let saturationCurve = null;
   const pipelines = new WeakMap();
+  // Players whose speed and pitch mode the effect has set. Until then both are
+  // the page's own, such as a speed chosen in YouTube's player.
+  const changedPlayers = new WeakSet();
   const activePipelines = new Map();
-  const pendingMetadata = new WeakSet();
+  const pendingData = new WeakSet();
   let mediaProcessTimer = null;
+  // Whether this engine, and not the browser, has suspended the context.
+  let asleep = false;
+  // When it was last all right: running for a song, just woken or changed.
+  let fineAt = 0;
 
   let currentSettings = { ...NEUTRAL_SETTINGS };
   let effectEnabled = false;
@@ -334,9 +358,55 @@
   }
   // ---- End of the limiter stage ----
 
+  // Whether a captured player is playing, by its own account. One that is
+  // buffering, seeking or cut off from the network counts: it goes on by
+  // itself, and in Chromium only while the context runs.
+  function somethingPlays() {
+    return [...activePipelines.keys()].some((media) => !media.paused && !media.ended);
+  }
+
+  // For whatever may mean that a song starts. The engine's own sleep ends
+  // only if one does; a context the browser holds back is always asked for.
   function resumeAudioContext() {
-    if (audioContext?.state !== 'suspended') return;
-    audioContext.resume().catch(() => {});
+    if (!audioContext || (asleep && !somethingPlays())) return;
+    if (asleep || audioContext.state === 'suspended') audioContext.resume().catch(() => {});
+    asleep = false;
+    fineAt = window.performance.now();
+  }
+
+  function sleep() {
+    asleep = true;
+    audioContext.suspend().catch(() => {});
+  }
+
+  // The one rule: while a captured player plays, the context runs, and once
+  // none has for a minute, it sleeps. Asked with every check on the bridge,
+  // it goes by what the players and the context say of themselves then, and
+  // not by which events came or what was asked for before. So whatever went
+  // wrong, a song that plays gets its sound back by itself.
+  function tendAudioContext() {
+    if (!SLEEPS || !audioContext) return;
+    const running = audioContext.state === 'running';
+    const sinceFine = window.performance.now() - fineAt;
+    if (!somethingPlays()) {
+      if (running && sinceFine >= IDLE_MS) sleep();
+    } else if (running) {
+      fineAt = window.performance.now();
+    } else if (sinceFine >= (asleep ? RETRY_MS : START_MS)) {
+      // From the start: see handleOutputError.
+      if (!asleep) sleep();
+      resumeAudioContext();
+    }
+  }
+
+  // When the sound output fails just as the context starts, Chromium doesn't
+  // try it again, whatever resume() asks, until the context is suspended.
+  // The rule does, after a rest, because the output may stay broken. It is
+  // asked here too, for a tab hidden so long that the check on the bridge runs
+  // once a minute, and a little late, so that the rest is over.
+  function handleOutputError() {
+    sleep();
+    window.setTimeout(tendAudioContext, RETRY_MS + 100);
   }
 
   // The path each setting is scheduled to take, as the points it reaches:
@@ -361,6 +431,16 @@
   // Replaces a setting's path from `start` on with `points`, keeping the old
   // path up to `start`, so a change that overlaps an earlier one never jumps.
   function schedulePath(context, param, start, points) {
+    // A sleeping context's clock stands still: a fade or a silent gap would
+    // wait there and be heard in the next song. Nothing can be heard now, so
+    // the setting goes straight to where it would end.
+    if (asleep) {
+      const { value } = points.at(-1);
+      param.cancelScheduledValues(0);
+      param.value = value;
+      paths.set(param, [{ time: 0, value, ramp: false }]);
+      return;
+    }
     const path = paths.get(param) ?? [{ time: 0, value: param.value, ramp: false }];
     const value = pathValue(path, start);
     param.cancelScheduledValues(start);
@@ -373,6 +453,8 @@
     const kept = path.filter((point) => point.time < start);
     const played = kept.findLastIndex((point) => point.time <= context.currentTime);
     paths.set(param, [...kept.slice(Math.max(played, 0)), { time: start, value, ramp: true }, ...points]);
+    // Nor may it go to sleep partway through.
+    if (points.some((point) => point.value !== value)) fineAt = window.performance.now();
   }
 
   function smoothTo(param, value) {
@@ -425,6 +507,51 @@
     right.connect(merger, 0, 1);
 
     return merger;
+  }
+
+  // Reverb and saturation are most of the work of the whole graph, and a
+  // browser does it also while the gain after them is 0. So the equalizer
+  // leads to each only from the moment a setting uses it. For the rest of the
+  // song it stays, so a slider moved to 0 and back, or the effect turned off
+  // and on, sounds as if both were always there. (The echo costs next to
+  // nothing and always is.)
+  function feedUsedEffects(pipeline, used) {
+    if (used.saturation > 0) feed(pipeline, pipeline.saturator);
+    if (used.reverb > 0) {
+      if (pipeline.convolver.buffer) feed(pipeline, pipeline.convolver);
+      else buildReverb(pipeline);
+    }
+  }
+
+  // As a song starts, silence is all that goes into the graph, so whatever
+  // the settings don't use can leave it without being cut off.
+  function restUnusedEffects(pipeline, used) {
+    if (!(used.saturation > 0)) rest(pipeline, pipeline.saturator);
+    if (!(used.reverb > 0)) rest(pipeline, pipeline.convolver);
+  }
+
+  function feed(pipeline, node) {
+    if (pipeline.fed.has(node)) return;
+    pipeline.equalized.connect(node);
+    pipeline.fed.add(node);
+  }
+
+  function rest(pipeline, node) {
+    if (pipeline.fed.delete(node)) pipeline.equalized.disconnect(node);
+  }
+
+  // In a task of its own, after the one that schedules the change it is for.
+  // This can hold up the page for longer than changes are scheduled ahead, and
+  // in Firefox the page's audio clock stands still until the task is over, so
+  // in the same task they would come too late, and jump. Should it fail, the
+  // song plays on without reverb, and the next change tries again.
+  function buildReverb(pipeline) {
+    pipeline.reverbTimer ??= window.setTimeout(() => {
+      pipeline.reverbTimer = null;
+      impulseResponse ??= createImpulseResponse(audioContext, REVERB_DURATION, REVERB_DECAY);
+      pipeline.convolver.buffer = impulseResponse;
+      feed(pipeline, pipeline.convolver);
+    }, 0);
   }
 
   // Crossfades between the unchanged path and the effect. While the output
@@ -489,6 +616,7 @@
   }
 
   function setPlayback(media, speed, keepPitch) {
+    changedPlayers.add(media);
     media.playbackRate = speed;
     setPitchMode(media, keepPitch);
   }
@@ -500,11 +628,13 @@
   }
 
   // Sets the crossfade and the player's speed and pitch mode. A change that
-  // makes the player click waits until the output has faded out.
+  // makes the player click waits until the output has faded out. While the
+  // context sleeps there is nothing to fade out.
   function changePlayback(media, pipeline, enabled, speed, keepPitch) {
+    const waiting = pipeline.pendingPlayback;
     cancelPendingPlayback(pipeline);
 
-    if (!playbackClicks(media, speed, keepPitch)) {
+    if (asleep || !playbackClicks(media, speed, keepPitch)) {
       setPipelineEnabled(pipeline, enabled);
       setPlayback(media, speed, keepPitch);
       return;
@@ -512,13 +642,11 @@
 
     const speedBefore = media.playbackRate;
     const change = () => {
-      if (pipeline.pendingPlayback !== change) return;
-      pipeline.pendingPlayback = null;
       // A change to the effect is made only while the effect is on and the
       // extension is there. Turning either off replaces a waiting change
-      // with the one that puts the player back, except for a player it
-      // can't reach just then (out of the page, or one too many), whose
-      // waiting change ends here.
+      // with the one that puts the player back, except for a player the
+      // effect hasn't changed yet or one it can't reach just then (out of
+      // the page, or one too many), whose waiting change ends here.
       if (enabled && !(bridgeConnected && effectEnabled)) {
         setPipelineEnabled(pipeline, false);
         return;
@@ -541,10 +669,21 @@
       }
       setPlayback(media, speed, keepPitch);
     };
-    // While a change is waiting, the output stays silent.
-    pipeline.pendingPlayback = change;
+    // While a change is waiting, the output stays silent. One that takes the
+    // place of another keeps its fade and its time.
+    if (waiting) {
+      waiting.change = change;
+      pipeline.pendingPlayback = waiting;
+      return;
+    }
+    const next = { change };
+    pipeline.pendingPlayback = next;
     setPipelineEnabled(pipeline, enabled);
-    window.setTimeout(change, PLAYER_CHANGE_DELAY_MS);
+    window.setTimeout(() => {
+      if (pipeline.pendingPlayback !== next) return;
+      pipeline.pendingPlayback = null;
+      next.change();
+    }, PLAYER_CHANGE_DELAY_MS);
   }
 
   function connectPipeline(media, pipeline) {
@@ -558,6 +697,7 @@
     media.addEventListener('play', pipeline.playListener);
     pipeline.connected = true;
     activePipelines.set(media, pipeline);
+    if (asleep) resumeAudioContext();
     return true;
   }
 
@@ -568,6 +708,10 @@
     pipeline.bypass.disconnect();
     pipeline.processed.disconnect();
     media.removeEventListener('play', pipeline.playListener);
+    // Browsers can keep a player long after the page let go of it, and its
+    // reverb holds about 20 MB. If the player comes back, it is built again.
+    rest(pipeline, pipeline.convolver);
+    pipeline.convolver.buffer = null;
     pipeline.connected = false;
     activePipelines.delete(media);
   }
@@ -578,6 +722,15 @@
     }
   }
 
+  function openAudioContext() {
+    if (audioContext) return;
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    if (SLEEPS) audioContext.addEventListener('error', handleOutputError);
+    // Its minute begins now: the player it is opened for can still turn out to
+    // be protected, and then nothing ever plays in it.
+    fineAt = window.performance.now();
+  }
+
   function createPipeline(media) {
     if (media.mediaKeys) {
       drmDetected = true;
@@ -586,9 +739,7 @@
 
     if (activePipelines.size >= MAX_ACTIVE_PIPELINES) return null;
 
-    if (!audioContext) {
-      audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    }
+    openAudioContext();
     resumeAudioContext();
 
     const context = audioContext;
@@ -605,8 +756,6 @@
       const eqHigh = createFilter(context, 'highshelf', EQ_HIGH_FREQUENCY);
 
       const convolver = context.createConvolver();
-      impulseResponse ??= createImpulseResponse(context, REVERB_DURATION, REVERB_DECAY);
-      convolver.buffer = impulseResponse;
 
       const delay = context.createDelay(1.0);
       delay.delayTime.value = ECHO_DELAY_SECONDS;
@@ -635,14 +784,18 @@
       eqLow.connect(eqMid);
       eqMid.connect(eqHigh);
 
-      eqHigh.connect(dry).connect(mixed);
-      eqHigh.connect(convolver).connect(wet).connect(mixed);
+      // What the song itself and every effect are made from. It leads to the
+      // reverb and the saturation once they are used (feedUsedEffects).
+      const equalized = eqHigh;
 
-      eqHigh.connect(delay);
+      equalized.connect(dry).connect(mixed);
+      convolver.connect(wet).connect(mixed);
+
+      equalized.connect(delay);
       delay.connect(createGain(context, ECHO_FEEDBACK)).connect(delay);
       delay.connect(echo).connect(mixed);
 
-      eqHigh.connect(saturator).connect(saturation).connect(mixed);
+      saturator.connect(saturation).connect(mixed);
 
       connectLimiter(context, connectStereoWidth(context, mixed, width).connect(pan))
         .connect(processed)
@@ -663,6 +816,12 @@
         pan,
         bypass,
         processed,
+        equalized,
+        convolver,
+        saturator,
+        // Which of the two the equalizer leads to.
+        fed: new Set(),
+        reverbTimer: null,
         // Silent until then: the player's click from a change, or Firefox's
         // gap when a player is first routed in, has passed by this time.
         quietUntil: context.currentTime + CAPTURE_SILENCE_SECONDS,
@@ -672,10 +831,13 @@
       };
       pipeline.playListener = () => {
         resumeAudioContext();
+        restUnusedEffects(pipeline, bridgeConnected && effectEnabled ? currentSettings : NEUTRAL_SETTINGS);
         applySettings(media);
       };
       pipelines.set(media, pipeline);
       activePipelines.set(media, pipeline);
+      // This one may be playing already.
+      if (asleep) resumeAudioContext();
 
       // Reused media elements often reset playbackRate when a new track starts.
       media.addEventListener('play', pipeline.playListener);
@@ -714,6 +876,13 @@
       return;
     }
 
+    // The page's own speed and pitch mode stay. The effect's first change, if
+    // it is still waiting, ends by itself (changePlayback).
+    if (!effectEnabled && !changedPlayers.has(media)) {
+      if (pipeline && connectPipeline(media, pipeline)) setPipelineEnabled(pipeline, false);
+      return;
+    }
+
     if (!effectEnabled) {
       const { speed, keepPitch } = NEUTRAL_SETTINGS;
       if (pipeline && connectPipeline(media, pipeline)) {
@@ -744,6 +913,7 @@
     // Room under the limiter for what the equalizer turns up.
     smoothTo(pipeline.mixed.gain, limiterHeadroom(settings));
 
+    feedUsedEffects(pipeline, settings);
     const reverbMix = settings.reverb / 100;
     smoothTo(pipeline.wet.gain, reverbMix * REVERB_WET_SCALE);
     smoothTo(pipeline.dry.gain, 1 - reverbMix * REVERB_DRY_DUCK);
@@ -763,17 +933,27 @@
     playerDetected = mediaElements.length > 0;
 
     for (const media of mediaElements) {
-      // A replacement player may already have fired loadedmetadata by the time
-      // YouTube attaches it to the document. Attach as soon as metadata exists
-      // so we do not wait forever for an event that has already happened.
-      if (!effectEnabled || pipelines.has(media) || media.readyState >= HAVE_METADATA) {
+      // A player is taken once it has something to play, and not before: a
+      // site gives a protected player its keys after the metadata, Firefox
+      // refuses them for a player that has been taken, and only the keys show
+      // that it is protected. A replacement player may already have fired
+      // loadeddata by the time YouTube attaches it to the document, so we do
+      // not wait forever for an event that has already happened.
+      if (!effectEnabled || pipelines.has(media) || media.readyState >= HAVE_CURRENT_DATA) {
         applySettings(media);
-      } else if (!pendingMetadata.has(media)) {
-        pendingMetadata.add(media);
+      } else if (!pendingData.has(media)) {
+        pendingData.add(media);
+        // Opened only then, the context takes Chromium long enough for the
+        // song's first 20 ms or so to be heard without the effect.
+        const prepare = () => {
+          if (effectEnabled && !media.mediaKeys) openAudioContext();
+        };
+        if (media.readyState >= HAVE_METADATA) prepare();
+        else media.addEventListener('loadedmetadata', prepare, { once: true });
         media.addEventListener(
-          'loadedmetadata',
+          'loadeddata',
           () => {
-            pendingMetadata.delete(media);
+            pendingData.delete(media);
             if (media.isConnected) {
               applySettings(media);
               if (blockReason()) effectEnabled = false;
@@ -841,13 +1021,21 @@
     if (started) return;
     started = true;
 
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    // The document and not its root element: a page that has only begun to
+    // load may not have that yet when Firefox runs this.
+    observer.observe(document, { childList: true, subtree: true });
 
     // YouTube changes routes without replacing the document.
     document.addEventListener('yt-navigate-finish', () => {
       processMediaElements();
       postState(null, true);
     });
+
+    // A page's mark for a live stream can come after the stream has begun to
+    // play, so a player taken while the page was loading is looked at again.
+    window.addEventListener('load', () => {
+      if (effectEnabled) processMediaElements();
+    }, { once: true });
 
     // Browsers may require a later page gesture before a suspended AudioContext can resume.
     document.addEventListener('click', resumeAudioContext);
@@ -868,28 +1056,20 @@
     if (bridgeCheckTimer !== null) return;
 
     bridgeCheckTimer = window.setInterval(() => {
+      tendAudioContext();
       if (bridgeAnswers()) return;
 
-      window.clearInterval(bridgeCheckTimer);
-      bridgeCheckTimer = null;
+      // The rule goes on until the context runs, and leaves it running.
+      if (!SLEEPS || audioContext?.state !== 'suspended') {
+        window.clearInterval(bridgeCheckTimer);
+        bridgeCheckTimer = null;
+      }
       if (effectEnabled) {
         effectEnabled = false;
         processMediaElements();
       }
       bridgeConnected = false;
     }, BRIDGE_CHECK_MS);
-  }
-
-  function process(requestId, waitForPage) {
-    const run = () => {
-      processMediaElements();
-      postState(requestId);
-    };
-    if (waitForPage && document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', run, { once: true });
-    } else {
-      run();
-    }
   }
 
   window.addEventListener('message', (event) => {
@@ -904,8 +1084,8 @@
       revision = event.data.revision ?? null;
       currentSettings = normalizeSettings(event.data.settings);
       effectEnabled = event.data.enabled === true;
-      // State restored after a reload waits for the page's players.
-      process(requestId, event.data.restoring === true);
+      processMediaElements();
+      postState(requestId);
     } else if (type === 'GET_STATE') {
       postState(requestId);
     }
