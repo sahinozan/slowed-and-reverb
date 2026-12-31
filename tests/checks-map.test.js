@@ -3,19 +3,21 @@
 // Checks checks.json, the map of which checks a change needs: that it is
 // whole, that every tracked file has a rule and every pattern still decides
 // a file, that what decides the checks always runs all of them, that the CI
-// jobs it names run its commands, and that every file the browser tests
-// load has them in the map.
+// jobs it names run its commands, that every file the browser tests load has
+// them in the map, and that the classifier knows every package the browser
+// tests and the audio suites load.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { isBuiltin } = require('node:module');
 const { describe, test } = require('node:test');
-const { BROWSER_JOB, checksFor, classifyFiles, patternRegExp, readMap, ruleFor } = require('../scripts/classify-ci-changes');
+const { BROWSER_JOB, LOADED, checksFor, classifyFiles, patternRegExp, readMap, ruleFor } = require('../scripts/classify-ci-changes');
 
 const { root } = require('./helpers/load-script');
-const { commandFiles, jobFiles, loadClosure, namedFiles, playwrightFiles } = require('./helpers/load-graph');
+const { commandFiles, jobFiles, loadClosure, moduleLoads, namedFiles, playwrightFiles } = require('./helpers/load-graph');
 
 const source = fs.readFileSync(path.join(root, 'checks.json'), 'utf8');
 const map = readMap(source);
@@ -65,6 +67,14 @@ function browserLoadProblems(checkMap, scripts, workflowText, playwright) {
   return [...new Set(problems)];
 }
 
+// The npm packages these files load, by name. The part after a package's
+// name, as in puppeteer-core/internal, is left out.
+function packagesOf(files, read = (file) => fs.readFileSync(path.join(root, file), 'utf8')) {
+  const requests = files.filter((file) => /\.[cm]?js$/.test(file)).flatMap((file) => moduleLoads(file, read(file)).requests);
+  const names = requests.filter((request) => !/^\.{0,2}\//.test(request) && !isBuiltin(request));
+  return [...new Set(names.map((name) => /^(?:@[^/]+\/)?[^/]+/.exec(name)[0]))].sort();
+}
+
 describe('the map of which checks a change needs', () => {
   test('git lists the repository', () => {
     for (const file of ['checks.json', 'package.json', 'extension/content.js', 'site/index.html']) {
@@ -104,7 +114,9 @@ describe('the map of which checks a change needs', () => {
       const { job, run } = map.checks[name];
       const text = new RegExp(`^ {2}${job}:\\n[\\s\\S]*?(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(ciWorkflow)?.[0];
       assert.ok(text, `ci.yml has no ${job} job`);
-      for (const command of run) assert.match(text, new RegExp(`^ {8}run: ${command}$`, 'm'), `${job} doesn't run ${command}`);
+      // test:ui may run in one browser at a time; tests/ci-workflow.test.js
+      // checks that every browser has its turn.
+      for (const command of run) assert.match(text, new RegExp(`^ {8}run: ${command}(?: -- --project=\\w+)?$`, 'm'), `${job} doesn't run ${command}`);
     }
     // The checks a workflow of its own runs name a workflow that is there.
     const own = Object.entries(map.checks).filter(([, check]) => check.by === 'workflow');
@@ -172,6 +184,20 @@ describe('the map of which checks a change needs', () => {
     // which is why those don't need the browser tests.
     const loaded = new Set([...e2e, ...ui, ...firefox, ...steps]);
     for (const file of loaded) assert.ok(!file.startsWith('e2e/audio-capture/'), file);
+    // The packages they load are the ones the classifier looks for in a
+    // changed lockfile, and so are the audio suites'.
+    assert.deepEqual(packagesOf([...loaded]), LOADED);
+    const audioCommands = Object.keys(scripts).filter((name) => name.startsWith('test:audio'));
+    const audio = loadClosure(audioCommands.flatMap((name) => commandFiles(scripts, name, tracked, playwright)), { scripts, tracked, playwright });
+    assert.deepEqual(audio.unread, []);
+    for (const file of ['e2e/audio-capture/firefox-trial.js', 'e2e/audio-capture/browsers.js', 'e2e/firefox-launch.js']) {
+      assert.ok(audio.files.includes(file), `the audio suites weren't followed to ${file}`);
+    }
+    assert.deepEqual(packagesOf(audio.files), LOADED);
+    // None reads a package's files some other way but this one, which reads
+    // these two's versions.
+    const scriptsLoaded = [...new Set([...loaded, ...audio.files])].filter((file) => file.endsWith('.js'));
+    assert.deepEqual(scriptsLoaded.filter((file) => fs.readFileSync(path.join(root, file), 'utf8').includes('node_modules')), ['e2e/audio-capture/browsers.js']);
     for (const file of ['scripts/dependency-audit.js', 'scripts/firefox-release.js', 'scripts/check-whitespace.js', 'scripts/node-test-results.js']) {
       assert.ok(!loaded.has(file), file);
       assert.deepEqual(classifyFiles([file], map), { browser: false }, file);
@@ -237,6 +263,14 @@ describe('the map of which checks a change needs', () => {
     ]);
     // A comment that names a file isn't a step.
     assert.deepEqual(browserLoadProblems(map, scripts, step('true # not scripts/ci-install-firefox.sh').replace('        run: true # not', '        # bash'), playwright), []);
+  });
+
+  test('finds a package a suite starts to load', () => {
+    const files = {
+      'a.js': "const { test } = require('@playwright/test');\nconst axe = require.resolve('axe-core/axe.min.js');\n// require('commented')\nrequire('./b');\nrequire('node:fs');\nrequire('fs/promises');",
+      'b.js': "import('@scope/name/deep.js');"
+    };
+    assert.deepEqual(packagesOf(Object.keys(files), (file) => files[file]), ['@playwright/test', '@scope/name', 'axe-core']);
   });
 
   test('follows what a module loads however it is written, and says what it can\'t follow', () => {

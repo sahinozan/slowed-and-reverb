@@ -90,28 +90,36 @@ jobs:
               mkdir -p "$(dirname "$policy_copy")"
               git show "$baseline:$classifier" > "$policy_copy"
               version=$(node "$policy_copy" --policy-version < /dev/null)
-              if [[ "$version" != 3 ]]; then
+              if [[ "$version" != 4 ]]; then
                 echo "::notice::The baseline's $classifier has another policy format, so every check runs."
               elif ! git cat-file -e "$baseline:$map" 2>/dev/null; then
                 echo "::notice::The baseline has no $map, so every check runs."
               else
                 git show "$baseline:$map" > "$policy_dir/$map"
+                # The classifier reads the package files where the change
+                # started and where it ends, as the comparison of paths does.
+                before="$baseline"
+                if [[ "$EVENT_NAME" == pull_request ]]; then before=$(git merge-base "$baseline" "$HEAD_SHA"); fi
                 # --no-renames lists a renamed file's old path too.
-                decision=$(git diff --no-renames --name-only -z "$range" | node "$policy_copy")
+                decision=$(git diff --no-renames --name-only -z "$range" | node "$policy_copy" browser "$before" "$HEAD_SHA")
                 case "$decision" in
                   browser=true | browser=false) policy=base browser="${decision#browser=}" ;;
                   *) echo "::error::The classifier printed something unexpected: $decision"; exit 1 ;;
                 esac
                 # main takes only pull requests that are up to date with it
                 # and passed this workflow (its branch protection), so a push
-                # brings files the browser tests have just run on. They run
-                # again only for a change to what the browser job's caches
-                # are made from: a pull request can read main's caches but
-                # not another pull request's, so main has to save them.
-                if [[ "$EVENT_NAME" == push && "$browser" == true ]] &&
-                  git diff --quiet "$range" -- package-lock.json .github/workflows/ci.yml; then
-                  echo "::notice::The pull request ran the browser tests on these files, so they don't run again."
-                  policy=merged browser=false
+                # brings files the browser tests have just run on, or didn't
+                # need to. They run again only, and always, for a change to
+                # what the browser job's caches are made from: a pull request
+                # can read main's caches but not another pull request's, so
+                # main has to save them.
+                if [[ "$EVENT_NAME" == push ]]; then
+                  if ! git diff --quiet "$range" -- package-lock.json .github/workflows/ci.yml; then
+                    browser=true
+                  elif [[ "$browser" == true ]]; then
+                    echo "::notice::The pull request ran the browser tests on these files, so they don't run again."
+                    policy=merged browser=false
+                  fi
                 fi
               fi
             fi
@@ -155,7 +163,7 @@ jobs:
         run: npm run check
 
   browser-smoke:
-    name: Browser smoke (${{ matrix.os }})
+    name: Browser smoke (${{ matrix.os }}, ${{ matrix.part }})
     needs: classify
     if: needs.classify.outputs.browser == 'true'
     runs-on: ${{ matrix.os }}
@@ -166,8 +174,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        # Firefox plays the website's demo only through a sound device. The
-        # Ubuntu job starts a PulseAudio null sink for it; GitHub's Windows
+        # Side by side, each on a runner of its own: the extension's tests in
+        # both browsers, and the popup and website pages in each. A command
+        # belongs to one part; tests/ci-workflow.test.js finds one that no
+        # part runs.
+        part: [extension, pages-chromium, pages-firefox]
+        # Firefox plays the website's demo only through a sound device. On
+        # Ubuntu its part starts a PulseAudio null sink; GitHub's Windows
         # runners have no device, and adding one takes a third-party driver,
         # so there the tests tagged @playback run in Chromium alone
         # (playwright.ui.config.js).
@@ -212,15 +225,17 @@ jobs:
           version=$(node -p "require('./package-lock.json').packages['node_modules/@playwright/test'].version")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Firefox's pages need neither Chromium nor its libraries.
       - name: Restore Playwright Chromium
         id: playwright-cache
+        if: matrix.part != 'pages-firefox'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.os == 'Windows' && '~\AppData\Local\ms-playwright' || '~/.cache/ms-playwright' }}
           key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
 
       - name: Install Playwright Chromium
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: matrix.part != 'pages-firefox' && steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps --no-shell chromium
 
       # The cache holds only the browser, so Linux still needs its libraries.
@@ -229,6 +244,7 @@ jobs:
         run: npx playwright install-deps chromium
 
       - name: Run extension browser smoke tests
+        if: matrix.part == 'extension'
         run: npm run test:e2e
 
       # An experiment: on GitHub's Ubuntu runners Firefox can be slow to
@@ -236,7 +252,7 @@ jobs:
       # first, so it is in memory, and logs how long the disk took. It can't
       # stop the tests.
       - name: Read Firefox's files into memory
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part != 'pages-chromium'
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -253,12 +269,13 @@ jobs:
 
       # Uses the Firefox already installed on GitHub's runners.
       - name: Run the Firefox turn-off test
+        if: matrix.part == 'extension'
         run: npm run test:firefox
 
-      # A virtual output device for the website's demo, as in the audio
-      # workflow. It starts only here, so the tests above run without one.
+      # A virtual output device for the website's demo in Firefox, as in the
+      # audio workflow. Chromium plays without one.
       - name: Start a PulseAudio null sink
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'pages-firefox'
         timeout-minutes: 15
         shell: bash
         run: |
@@ -275,13 +292,18 @@ jobs:
       # The popup in each state that changes its layout, and the website with
       # its demo, as pages in Playwright's Chromium and the same installed
       # Firefox.
-      - name: Run the popup layout and website tests
+      - name: Run the popup layout and website tests in Chromium
+        if: matrix.part == 'pages-chromium'
+        run: npm run test:ui -- --project=chromium
+
+      - name: Run the popup layout and website tests in Firefox
+        if: matrix.part == 'pages-firefox'
         env:
           SLOWED_REVERB_UI_FIREFOX_PLAYBACK: ${{ matrix.firefox-playback }}
-        run: npm run test:ui
+        run: npm run test:ui -- --project=firefox
 
       - name: Show and stop the sound server
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.part == 'pages-firefox' }}
         shell: bash
         run: |
           pactl info || true
@@ -293,7 +315,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: playwright-${{ matrix.os }}
+          name: playwright-${{ matrix.os }}-${{ matrix.part }}
           path: |
             playwright-report/
             test-results/

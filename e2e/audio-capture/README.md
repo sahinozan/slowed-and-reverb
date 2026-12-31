@@ -159,6 +159,14 @@ once all of these hold; until then, run it and listen too:
   and 5 ms either side, so an extension click that close passes too. Any
   other slip or click fails. `firefox-capture-click.js` reproduces it.
 
+  It comes in the other checks too, on Spotify, where the player is already
+  playing when it is routed: in 6 of 90 songs that started with the effect
+  on, on main and on two changed builds alike (Firefox 162.0.2, December 31,
+  2026). There a click is taken as the frame, once in a recording and in the
+  graph's first 5 seconds, only if it is one empty frame with the song
+  unbroken around it, or, through the effect, if every tone slips there by
+  one frame of the song (`lateFrameClick` in `regression.js`).
+
   The frame is early in a recording when the sound output is slow to
   start. While the output starts, Firefox runs the graph on a clock of its
   own and the song goes through it, and the recording begins with the
@@ -187,6 +195,12 @@ once all of these hold; until then, run it and listen too:
   left as it is, and the Mac's Firefox run goes through the muted speakers
   with Bluetooth off (the `mac-audio-run` skill), where no start-up
   measured has brought the frame within 2 seconds of the gap.
+- **A silent start after a reload.** On Spotify in Firefox, the player can
+  give the graph nothing for about the song's first second after a reload,
+  which fails as about 420 ms of silence at 0 ms. It takes the suite's
+  uncompressed song: in Firefox 162.0.2 a compressed one was never silent in
+  120 starts, and this one was in 3 of 40 on main (December 31, 2026). The
+  engine builds its reverb as the player is routed because it is rarer then.
 - It records the graph's output inside the browser, not what reached a
   speaker; the song before the effect first turns on isn't recorded, and
   the observer's nodes haven't been compared with an uninstrumented

@@ -16,8 +16,12 @@ Take one at a time: each merge changes `main` under the others.
    Read the release notes it quotes for anything that changes how the tests
    or the build behave.
 2. **See what it needs.** `npm run checks:for -- <the files it changes>`
-   lists the checks. For the lockfile that includes the hosted audio suites
-   and the dependency audit; for a workflow, every check CI decides.
+   lists the checks. For the lockfile that includes the browser tests, the
+   hosted audio suites and the dependency audit; for a workflow, every check
+   CI decides. The command sees only paths. CI also compares the lockfiles,
+   and skips the browser tests and the audio suites for an update that
+   doesn't reach what they load: `@playwright/test`, `puppeteer-core` and
+   what those install. Anything else runs them.
 3. **Bring it up to date with `main`.** If it is behind, comment
    `@dependabot rebase` on it and wait for the new commit. The runs count
    only on the final commit.
@@ -25,7 +29,9 @@ Take one at a time: each merge changes `main` under the others.
    - CI's required check, "Lint, test, and package".
    - The "Audio suites" workflow when the map asks for `audio-hosted`: both
      jobs passed, none skipped or canceled. It isn't a required check, so
-     look.
+     look. For an update to the other tools they are skipped, which GitHub
+     shows as one entry, not two jobs. That is right if the run's "Classify
+     changes for the audio suites" job passed and says they aren't needed.
    - The "Dependency audit" workflow when the map asks for
      `dependency-audit`: it passed. If not, run
      `npm run audit:dependencies -- <folder>` on the branch and read the
@@ -44,7 +50,9 @@ Take one at a time: each merge changes `main` under the others.
    description become the commit message: make sure they still say what the
    final change is.
 8. **After the merge**, the next Dependabot pull request needs its own
-   rebase and runs.
+   rebase and runs. Suites that an update skipped still run on `main`: the
+   browser tests at once, the audio suites on the next Monday or Thursday.
+   If they fail there, look first at the updates merged since they passed.
 
 When a browser driver's version changes, the browsers it downloads change
 with it: `npx playwright install --no-shell chromium` before running the

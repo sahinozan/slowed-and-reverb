@@ -33,7 +33,7 @@
     "audio-hosted": {
       "by": "workflow",
       "workflow": ".github/workflows/audio-capture-trial.yml",
-      "about": "Both jobs of the Audio suites workflow passed on the pull request's final commit, none skipped or canceled. GitHub starts it by itself, for a draft only once it is marked ready for review. It isn't a required check, so look."
+      "about": "Both jobs of the Audio suites workflow passed on the pull request's final commit, none skipped or canceled. GitHub starts it by itself, for a draft only once it is marked ready for review. It isn't a required check, so look. Skipped counts only when that run's own job, \"Classify changes for the audio suites\", passed and says they aren't needed, as for an update to a tool they never load; never for a change to the workflow itself."
     },
     "audio-mac": {
       "by": "hand",
@@ -185,8 +185,13 @@
       "needs": ["repo", "extension", "ui", "site", "audio-hosted"]
     },
     {
-      "about": "Dependencies and the Node.js version. They can change any test's result.",
-      "paths": [".nvmrc", "package-lock.json", "package.json"],
+      "about": "The Node.js version. It can change any test's result.",
+      "paths": [".nvmrc"],
+      "needs": ["repo", "extension", "ui", "site", "audio-hosted", "dependency-audit"]
+    },
+    {
+      "about": "Dependencies and the package commands. They can change any test's result. CI looks inside, though: a pull request that only updates tools the browser tests and the hosted audio suites never load skips both (scripts/classify-ci-changes.js). Anything else runs both, such as a new tool, or a package from outside the npm registry.",
+      "paths": ["package-lock.json", "package.json"],
       "needs": ["repo", "extension", "ui", "site", "audio-hosted", "dependency-audit"]
     },
     {

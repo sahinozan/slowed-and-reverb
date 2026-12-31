@@ -43,14 +43,17 @@ const {
   analyzeSpan,
   decodeChannels,
   dryRestoration,
+  emptyFrameAt,
   envelope,
   lateObserverErrors,
   markProblems,
   outsidePauses,
   phaseSlips,
+  slipsAsLateFrame,
   soundWallMs,
   unreadEvents,
-  spanHealth
+  spanHealth,
+  withoutFrame
 } = require('./metrics');
 
 const ARTIFACT_ROOT = path.join(root, 'test-results', 'audio-regression');
@@ -147,6 +150,9 @@ const LATE_FRAME_MS = [FIRST_ROUTE_MS.firefox, 5000];
 const PHASE_SCAN_FROM_MS = 300;
 const CLICK_PLACE_MS = 5;
 const LATE_FRAME_LABEL = "Firefox's late frame";
+// Recorded before a click that is taken as the frame, as before any action
+// (analyzeSpan).
+const LATE_CLICK_PRE_ROLL_MS = 100;
 // How long cleaning up after a check that couldn't finish may wait for the
 // page.
 const CLEANUP_MS = 5_000;
@@ -297,6 +303,33 @@ function changesNamed(labels) {
   const changes = labels ? CHANGES.filter(({ label }) => labels.includes(label)) : CHANGES;
   if (!changes.length || changes.length !== (labels ?? CHANGES).length) throw new Error(`no such changes: ${JSON.stringify(labels)}`);
   return { changes, from: CHANGES.slice(0, CHANGES.indexOf(changes[0])).reduce(settingsAfter, EFFECT) };
+}
+
+// The first click no action may make that is Firefox's late frame (README.md
+// in this folder, "Limits"), or null. It has to come within LATE_FRAME_MS of
+// the graph's first output, so a later one still fails. `emptyFrame` is where
+// it is in the recording if the unchanged song is heard there, or null through
+// the effect. `actions`, `segments` and `clicks` are analyzeSpan's.
+function lateFrameClick({ fromFrame, actions, segments, clicks, left, right, sampleRate, frameOffset }) {
+  for (const click of clicks) {
+    const graphMs = ((click.frame + frameOffset) / sampleRate) * 1000;
+    if (click.allowed || click.atMs < LATE_CLICK_PRE_ROLL_MS || graphMs < LATE_FRAME_MS[0] || graphMs > LATE_FRAME_MS[1]) continue;
+    const found = { frame: click.frame - fromFrame, frames: click.frames };
+    const emptyFrame = emptyFrameAt(left, right, found);
+    if (emptyFrame !== null) return { ...click, emptyFrame };
+    // Through the effect: the steady stretch the click is in, from the action
+    // before it to the one after it, says which tones to follow.
+    const from = Math.max(fromFrame, ...actions.map((action) => action.endFrame).filter((frame) => frame <= click.frame));
+    const to = Math.min(fromFrame + left.length, ...actions.map((action) => action.startFrame).filter((frame) => frame > click.frame));
+    const expect = segments.find((segment) => segment.fromFrame >= from && segment.toFrame <= to)?.expect;
+    const tones = expect?.channels?.map((channel) => (channel.tones ?? []).filter((tone) => tone.min > 0).map((tone) => tone.hz));
+    if (!expect?.media || !tones?.flat().length) continue;
+    const samples = sampleRate / (TONE.sampleRate * expect.media.rate);
+    if (slipsAsLateFrame({ left, right, sampleRate, click: found, tones, samples, from: from - fromFrame, to: to - fromFrame, slackMs: CLICK_PLACE_MS })) {
+      return { ...click, emptyFrame: null };
+    }
+  }
+  return null;
 }
 
 function defineRegression(browser) {
@@ -608,7 +641,27 @@ function defineRegression(browser) {
           result: { slips: lateFrame.slips }
         });
       }
-      const analysis = analyzeSpan({ sampleRate, fromFrame: span.fromFrame, left, right, actions: span.actions, segments: span.segments });
+      const analyze = () => analyzeSpan({ sampleRate, fromFrame: span.fromFrame, left, right, actions: span.actions, segments: span.segments });
+      let analysis = analyze();
+      // In the other checks the frame is looked for only where a click would
+      // fail them. The player is routed as the song starts there, and on
+      // Spotify it is already playing by then.
+      const lateClick =
+        target === 'firefox' && !lateFrame ? lateFrameClick({ ...span, clicks: analysis.clicks, left, right, sampleRate, frameOffset: end.recorder.frameOffset }) : null;
+      if (lateClick) {
+        // First, because it can fall in the time another action has.
+        span.actions.unshift({
+          label: LATE_FRAME_LABEL,
+          startFrame: lateClick.frame,
+          endFrame: lateClick.frame + lateClick.frames,
+          allow: { clicks: true, silenceMs: 0, windowMs: 0 },
+          durationMs: 0,
+          result: { peak: lateClick.peak, emptyFrame: lateClick.emptyFrame }
+        });
+        analysis = analyze();
+      }
+      // The unchanged song, as it is without the frame.
+      const [songLeft, songRight] = typeof lateClick?.emptyFrame === 'number' ? [left, right].map((samples) => withoutFrame(samples, lateClick.emptyFrame)) : [left, right];
       const problems = [...health, ...analysis.problems];
       for (const event of slips.filter((candidate) => !candidate.lateFrame)) {
         const moved = event.slips.map((slip) => `${slip.samples} at ${slip.hz} Hz`).join(', ');
@@ -624,8 +677,8 @@ function defineRegression(browser) {
       for (const action of span.actions.filter((candidate) => candidate.allow?.restores)) {
         const segment = span.segments.find((candidate) => candidate.fromFrame > action.endFrame);
         const restoration = dryRestoration({
-          left,
-          right,
+          left: songLeft,
+          right: songRight,
           sampleRate,
           fromFrame: span.fromFrame,
           startFrame: action.startFrame,
@@ -1323,4 +1376,4 @@ function defineRegression(browser) {
   });
 }
 
-module.exports = { CHANGES, changesNamed, defineRegression, dryExpect, effectExpect, LATE_FRAME_MS, PHASE_SCAN_FROM_MS, ringingTones, settingsAfter, withoutRinging };
+module.exports = { CHANGES, changesNamed, defineRegression, dryExpect, effectExpect, LATE_FRAME_MS, lateFrameClick, PHASE_SCAN_FROM_MS, ringingTones, settingsAfter, withoutRinging };

@@ -158,6 +158,11 @@ request's runs) isn't counted, even if the commit is merged later.
   image that breaks the suites, within a week instead of a day. The change
   touches the workflow's own file, so every setup's count starts again
   after its merge; on that day every count stood at 0.
+- **December 30, 2026:** a pull request that changes `package.json` or
+  `package-lock.json` skips the suites when nothing they load or run
+  changed. Which merges start the counts again stays as it was: any that
+  changes a file in the workflow's `paths`. The change touches the
+  workflow's own file, so every setup's count starts again after its merge.
 
 ## Records
 

@@ -7,6 +7,11 @@ the files you changed need. Setup is in [CONTRIBUTING.md](../CONTRIBUTING.md).
 The commands that use Firefox start the installed one; set `FIREFOX_BIN` for a
 Firefox somewhere else.
 
+CI runs the browser tests on Ubuntu and on Windows, in three parts side by side
+on each: the extension's tests (`test:e2e` and `test:firefox`), `test:ui` in
+Chromium, and `test:ui` in Firefox. The required check passes only when every
+part has.
+
 ## The unit tests
 
 `npm test` runs the real extension scripts against deterministic browser,
@@ -122,8 +127,10 @@ It checks the limiter's sound, without playing any
 before it decides how far to turn the sound down, which Chromium stopped doing
 in 2014, so the limiter turned loud, bright music down in Firefox only. Both
 engines and the website's demo carry the same limiter stage, which in Firefox
-puts a filter each side of the limiter to cancel that. The test renders the
-stage from each file offline in both browsers and checks that tones from
+puts a filter each side of the limiter to cancel that. The three files that
+carry the stage carry the same text, which `npm test` checks, so the test takes
+each different text once: a file that differed would get tests of its own. It
+renders the stage offline in both browsers and checks that tones from
 100 Hz to 18 kHz, white noise and a bass note under bursts of treble, all
 below the limiter's threshold, come out at the same level in both; that the
 defect is heard when it is put back; that a compressor without the filters is

@@ -1,9 +1,9 @@
 version: 2
 updates:
-  # Monthly, not weekly: an update changes the lockfile or a workflow, so it
-  # starts nearly every check, the hosted audio suites included, and starts
-  # them again each time it is brought up to date with main. Security updates
-  # don't follow this schedule: they still come at once.
+  # Monthly, not weekly: an update to the browser drivers or a workflow starts
+  # nearly every check, the hosted audio suites included, and any update
+  # starts its checks again each time it is brought up to date with main.
+  # Security updates don't follow this schedule: they still come at once.
   - package-ecosystem: npm
     directory: /
     schedule:

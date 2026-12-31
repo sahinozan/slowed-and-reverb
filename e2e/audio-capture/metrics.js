@@ -233,7 +233,6 @@ function measureWindow(before, after, read, { tones = [[], []] } = {}) {
     maxSilentRunMs: frames ? maxSilentRunMs(channels[0], channels[1], sampleRate) : null,
     channels: channels.map((samples, index) => ({
       ...channelStats(samples),
-      dominant: frames ? dominantTone(samples, sampleRate) : null,
       tones: (tones[index] ?? []).map((hz) => ({ expectedHz: hz, ...toneNear(samples, sampleRate, hz) }))
     }))
   };
@@ -242,8 +241,10 @@ function measureWindow(before, after, read, { tones = [[], []] } = {}) {
 // The problems with measured channels (measureWindow's or measureChannels'
 // `channels`) against `expect.channels`: tones ({ hz, min, max }), a
 // highest level ({ maxRms }, near-silence) or a lowest one ({ minRms }) per
-// channel.
-function signalProblems(channels, expect = {}) {
+// channel. `strongest` finds the strongest tone of the channel at an index.
+// That takes longer than every other reading together, so it is asked only
+// where the sound is wrong, and kept as that channel's `dominant`.
+function signalProblems(channels, expect = {}, strongest) {
   const problems = [];
   const fail = (code, message) => problems.push({ code, message });
   (expect.channels ?? []).forEach((wanted, index) => {
@@ -253,6 +254,7 @@ function signalProblems(channels, expect = {}) {
       const found = channel.tones.find((measured) => measured.expectedHz === tone.hz);
       const amplitude = found?.amplitude ?? 0;
       if (!(amplitude >= tone.min && amplitude <= (tone.max ?? Infinity))) {
+        channel.dominant ??= strongest(index);
         fail(
           'tone-missing',
           `channel ${index}: ${tone.hz} Hz at ${amplitude} (wanted ${tone.min} to ${tone.max ?? 'any'}), ` +
@@ -261,6 +263,7 @@ function signalProblems(channels, expect = {}) {
       }
     }
     if (wanted.maxRms !== undefined && !(channel.rms <= wanted.maxRms)) {
+      channel.dominant ??= strongest(index);
       fail('channel-not-silent', `channel ${index}: RMS ${channel.rms} (wanted at most ${wanted.maxRms})`);
     }
     if (wanted.minRms !== undefined && !(channel.rms >= wanted.minRms)) {
@@ -274,8 +277,8 @@ function signalProblems(channels, expect = {}) {
 // Every reason a measured window isn't a healthy capture. `expect.media`
 // ({ rate }) asks for a playing, unmuted player at that rate; each entry of
 // `expect.channels` can ask for tones ({ hz, min, max }) or near-silence
-// ({ maxRms }).
-function captureProblems(m, expect = {}) {
+// ({ maxRms }). Tones need `read`, the one the window was measured from.
+function captureProblems(m, expect = {}, read = null) {
   const problems = [];
   const fail = (code, message) => problems.push({ code, message });
 
@@ -312,7 +315,8 @@ function captureProblems(m, expect = {}) {
     fail('no-signal', `channel RMS ${m.channels.map((channel) => channel.rms).join(', ')}`);
   }
 
-  problems.push(...signalProblems(m.channels, expect));
+  const strongest = (index) => (m.frames ? dominantTone(decodeChannels(read)[index], m.sampleRate) : null);
+  problems.push(...signalProblems(m.channels, expect, strongest));
 
   if (expect.media) {
     const media = m.media;
@@ -467,7 +471,6 @@ function envelope(left, right, sampleRate, stepMs = 10) {
 function measureChannels(left, right, sampleRate, tones = [[], []]) {
   return [left, right].map((samples, index) => ({
     ...channelStats(samples),
-    dominant: samples.length ? dominantTone(samples, sampleRate) : null,
     tones: (tones[index] ?? []).map((hz) => ({ expectedHz: hz, ...toneNear(samples, sampleRate, hz) }))
   }));
 }
@@ -788,8 +791,9 @@ function analyzeSpan({ sampleRate, fromFrame, left, right, actions = [], segment
       fail('not-covered', `${segment.label}: only ${toMs(Math.max(0, to - from))} ms of steady sound recorded`);
       return { label: segment.label, fromMs: toMs(from), toMs: toMs(to), channels: null, problems: [] };
     }
-    const channels = measureChannels(left.subarray(from, to), right.subarray(from, to), sampleRate, toneLists(segment.expect));
-    const found = signalProblems(channels, segment.expect);
+    const steady = [left.subarray(from, to), right.subarray(from, to)];
+    const channels = measureChannels(...steady, sampleRate, toneLists(segment.expect));
+    const found = signalProblems(channels, segment.expect, (index) => dominantTone(steady[index], sampleRate));
     for (const problem of found) fail(problem.code, `${segment.label}: ${problem.message}`);
     return { label: segment.label, fromMs: toMs(from), toMs: toMs(to), channels, problems: found };
   });
@@ -892,8 +896,8 @@ function dryRestoration({ left, right, sampleRate, fromFrame, startFrame, toFram
   };
 }
 
-function assertHealthyCapture(m, expect) {
-  const problems = captureProblems(m, expect);
+function assertHealthyCapture(m, expect, read) {
+  const problems = captureProblems(m, expect, read);
   if (problems.length) {
     const error = new Error(`unhealthy capture: ${problems.map(({ code, message }) => `${code}: ${message}`).join('; ')}`);
     error.problems = problems;
@@ -945,29 +949,28 @@ function wave(omega, length) {
   return kept;
 }
 
+// The sum over a window of weight * a * b, `a` and `b` read from `from` on.
+function weightedSum(window, a, b, from) {
+  let sum = 0;
+  for (let i = 0; i < window.length; i++) sum += window[i] * a[from + i] * b[from + i];
+  return sum;
+}
+
+// The sums jointPhaseOf needs of the tones with each other, by window. They
+// don't depend on the sound, and every recording is read in the same
+// windows, so they are worked out once and kept.
+const toneSums = new Map();
+
 // The phase of the first of the tones at `omegas` in `length` samples from
 // `from`: a least-squares fit of all of them at once, each sample weighted
 // by a Hann window as in hannPhaseOf, so the others don't leak into it.
 function jointPhaseOf(samples, from, length, omegas) {
   const size = omegas.length * 2;
-  const matrix = Array.from({ length: size }, () => new Float64Array(size + 1));
-  const basis = new Float64Array(size);
   const window = hann(length);
-  const waves = omegas.map((omega) => wave(omega, from + length));
-  for (let i = 0; i < length; i++) {
-    const n = from + i;
-    const weight = window[i];
-    for (let k = 0; k < waves.length; k++) {
-      basis[2 * k] = waves[k].cos[n];
-      basis[2 * k + 1] = waves[k].sin[n];
-    }
-    for (let row = 0; row < size; row++) {
-      const weighted = weight * basis[row];
-      const sums = matrix[row];
-      for (let column = 0; column < size; column++) sums[column] += weighted * basis[column];
-      sums[size] += weighted * samples[n];
-    }
-  }
+  const basis = omegas.map((omega) => wave(omega, from + length)).flatMap(({ cos, sin }) => [cos, sin]);
+  const key = `${from} ${length} ${omegas}`;
+  if (!toneSums.has(key)) toneSums.set(key, basis.map((row) => basis.map((column) => weightedSum(window, row, column, from))));
+  const matrix = toneSums.get(key).map((sums, row) => [...sums, weightedSum(window, basis[row], samples, from)]);
   // Gaussian elimination with partial pivoting.
   for (let column = 0; column < size; column++) {
     let pivot = column;
@@ -1165,6 +1168,63 @@ function phaseSlips({ left, right, sampleRate, tones, lateFrame = null, scanFrom
   return events;
 }
 
+// Firefox's late frame where the song itself is heard, unchanged: one frame
+// of exactly 0 in both channels, put in between two frames of the song. With
+// it taken out, the song around it is as smooth as any of it: its largest
+// third difference stays under UNBROKEN (0.0002 at the suite's tones, where a
+// click is over 0.05), and it is heard on both sides. A frame that is
+// silenced, and not put in, leaves a gap in the song when it is taken out.
+// Gives the frame's index, or null.
+const UNBROKEN = 0.001;
+const UNBROKEN_REACH = 24;
+const HEARD = 0.05;
+function emptyFrameAt(left, right, click) {
+  // Each third difference looks back three frames, so the frame alone makes a
+  // click of four at most. A longer one has something else in it.
+  if (click.frames > 4) return null;
+  for (let at = Math.max(UNBROKEN_REACH, click.frame - 3); at <= click.frame && at + UNBROKEN_REACH < left.length; at++) {
+    if (left[at] !== 0 || right[at] !== 0) continue;
+    const heard = [at - UNBROKEN_REACH, at + 1].every((from) =>
+      [left, right].some((samples) => samples.subarray(from, from + UNBROKEN_REACH).some((value) => Math.abs(value) > HEARD))
+    );
+    if (!heard) continue;
+    const unbroken = [left, right].every((samples) => {
+      const around = withoutFrame(samples.subarray(at - UNBROKEN_REACH, at + UNBROKEN_REACH + 1), UNBROKEN_REACH);
+      return around.every((value, i) => i < 3 || Math.abs(thirdDifference(around, i)) < UNBROKEN);
+    });
+    if (unbroken) return at;
+  }
+  return null;
+}
+
+function withoutFrame(samples, at) {
+  const rest = new Float32Array(samples.length - 1);
+  rest.set(samples.subarray(0, at));
+  rest.set(samples.subarray(at + 1), at);
+  return rest;
+}
+
+// The same frame heard through the effect, which smooths it: every tone of
+// `tones` slips by `samples` at the click and nowhere near it (phaseSlips).
+// `from` and `to` are the stretch around the click in which nothing else
+// changes, looked at up to SLIP_REACH_MS either side.
+const SLIP_REACH_MS = 300;
+function slipsAsLateFrame({ left, right, sampleRate, click, tones, samples, from, to, slackMs = 5 }) {
+  const reach = Math.round((SLIP_REACH_MS / 1000) * sampleRate);
+  const start = Math.max(from, click.frame - reach);
+  const end = Math.min(to, click.frame + reach);
+  const events = phaseSlips({
+    left: left.subarray(start, end),
+    right: right.subarray(start, end),
+    sampleRate,
+    tones,
+    lateFrame: { samples, fromMs: -Infinity, toMs: Infinity },
+    scanFromMs: 0
+  });
+  const atMs = ((click.frame - start) / sampleRate) * 1000;
+  return events.length === 1 && events[0].lateFrame && atMs >= events[0].fromMs - slackMs && atMs <= events[0].toMs + slackMs;
+}
+
 module.exports = {
   CLICK_THRESHOLD,
   DRY_LEVEL_TOLERANCE,
@@ -1180,6 +1240,7 @@ module.exports = {
   decodeChannels,
   dominantTone,
   dryRestoration,
+  emptyFrameAt,
   envelope,
   findClicks,
   fitTone,
@@ -1193,11 +1254,13 @@ module.exports = {
   signalProblems,
   silentRuns,
   outsidePauses,
+  slipsAsLateFrame,
   slipsIn,
   soundWallMs,
   unreadEvents,
   spanHealth,
   toneAmplitudes,
   toneNear,
-  windowed
+  windowed,
+  withoutFrame
 };
