@@ -430,6 +430,14 @@
     if (pipeline.fed.delete(node)) pipeline.equalized.disconnect(node);
   }
 
+  // Each player has a context of its own. One made after the sound output
+  // changed can run at another sample rate, and a convolver refuses an
+  // impulse response made for a different one.
+  function impulseFor(context) {
+    if (impulseResponse?.sampleRate !== context.sampleRate) impulseResponse = createImpulseResponse(context);
+    return impulseResponse;
+  }
+
   // In a task of its own, after the one that schedules the change it is for.
   // This can hold up the page for longer than changes are scheduled ahead, and
   // in Firefox the page's audio clock stands still until the task is over, so
@@ -438,13 +446,7 @@
   function buildReverb(pipeline) {
     pipeline.reverbTimer ??= window.setTimeout(() => {
       pipeline.reverbTimer = null;
-      // Each player has a context of its own. One made after the sound output
-      // changed can run at another sample rate, and a convolver refuses an
-      // impulse response made for a different one.
-      if (impulseResponse?.sampleRate !== pipeline.context.sampleRate) {
-        impulseResponse = createImpulseResponse(pipeline.context);
-      }
-      pipeline.convolver.buffer = impulseResponse;
+      pipeline.convolver.buffer = impulseFor(pipeline.context);
       feed(pipeline, pipeline.convolver);
     }, 0);
   }
@@ -650,6 +652,12 @@
       const eqMid = createFilter(context, 'peaking', 1000, 1);
       const eqHigh = createFilter(context, 'highshelf', 4000);
       const convolver = context.createConvolver();
+      // Firefox can leave the first second of a song silent as its player is
+      // routed in. After a reload it did in 20 of 40 starts with the reverb
+      // built a moment later, and in 1 of 40 with it built here (Firefox 162,
+      // an uncompressed song; a compressed one never lost anything). So in
+      // Firefox it is built now, also when no setting uses it yet.
+      if (FIREFOX) convolver.buffer = impulseFor(context);
 
       const delay = context.createDelay(1);
       delay.delayTime.value = 0.35;

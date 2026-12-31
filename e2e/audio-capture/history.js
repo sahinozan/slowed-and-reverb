@@ -230,6 +230,7 @@ const HISTORY = [
     // builds the reverb comes too late and jumps. How often depends on how
     // long the build takes, which is made long enough here (60 ms, as on a
     // slow computer) for it to happen every time. Chromium's clock moves on.
+    // Not on Spotify, where in Firefox the reverb is built with the graph.
     id: 'reverb-built-with-its-change',
     commit: null,
     defect: 'A click in Firefox when the effect is turned on with reverb: the reverb was built in the same task as the fades, which then came too late',
@@ -237,21 +238,21 @@ const HISTORY = [
     note: 'Never shipped. No commit is named because this control came with the change.',
     browsers: ['firefox'],
     check: 'the reverb coming into use',
-    sites: ['youtube', 'spotify'],
-    mutations: ['youtube-main.js', 'spotify-main.js'].flatMap((file) => [
+    sites: ['youtube'],
+    mutations: [
       {
-        file,
+        file: 'youtube-main.js',
         find: 'pipeline.reverbTimer ??= window.setTimeout(() => {',
         replace: '(() => {',
         label: 'the reverb is built at once, among the changes'
       },
       {
-        file,
+        file: 'youtube-main.js',
         find: '      feed(pipeline, pipeline.convolver);\n    }, 0);',
         replace: '      feed(pipeline, pipeline.convolver);\n      for (const from = performance.now(); performance.now() - from < 60;);\n    })();',
         label: 'building it takes 60 ms'
       }
-    ]),
+    ],
     expect: [{ code: 'click', during: 'during turn on with reverb' }]
   },
   {

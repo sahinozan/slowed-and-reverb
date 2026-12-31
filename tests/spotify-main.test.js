@@ -445,6 +445,22 @@ describe('Spotify main-world audio engine', () => {
     assert.equal(context.convolvers[0].builds, 1);
   });
 
+  // What the page does right after the player is routed in decides how often
+  // Firefox leaves the start of the song silent (createPipeline).
+  test('builds the reverb with the graph in Firefox, and feeds it only once it is used', async () => {
+    const harness = setup({ userAgent: FIREFOX_USER_AGENT });
+    harness.apply(true, PLAIN);
+    harness.media.dispatchEvent(new harness.window.Event('playing'));
+    const [context] = FakeAudioContext.instances;
+    assert.equal(context.convolvers[0].builds, 1);
+    assert.deepEqual(atWork(), RESTING);
+    await settle();
+    harness.apply(true);
+    assert.deepEqual(atWork(), BOTH);
+    await settle();
+    assert.equal(context.convolvers[0].builds, 1);
+  });
+
   // Every Spotify player has a context of its own, and a context runs at the
   // rate of the sound output it was made for. A convolver refuses an impulse
   // response made for another rate, and the player would stay silent.
