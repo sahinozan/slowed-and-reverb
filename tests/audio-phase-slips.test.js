@@ -8,8 +8,8 @@
 const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
-const { phaseSlips } = require('../e2e/audio-capture/metrics');
-const { LATE_FRAME_MS, PHASE_SCAN_FROM_MS } = require('../e2e/audio-capture/regression');
+const { analyzeSpan, phaseSlips } = require('../e2e/audio-capture/metrics');
+const { LATE_FRAME_MS, PHASE_SCAN_FROM_MS, dryExpect, effectExpect, lateFrameClick } = require('../e2e/audio-capture/regression');
 
 const RATE = 48000;
 const TONES = [352, 528];
@@ -143,5 +143,100 @@ describe("the suite's phase scan", () => {
     assert.deepEqual(late([{ at: at(3000), by: 2.5 }]), [false]);
     // A second frame after the first.
     assert.deepEqual(late([{ at: at(2500), by: 1.25 }, { at: at(3500), by: 1.25 }]), [true, false]);
+  });
+});
+
+// The same frame in the checks that don't follow the phase: a click no action
+// may make is taken as the frame only if it is one (lateFrameClick in
+// e2e/audio-capture/regression.js).
+describe("a click that is Firefox's late frame", () => {
+  // Two seconds that start 0.8 s after the graph's first output, as the
+  // suite's do: the unchanged song, or the song through the effect. `edit`
+  // changes the recording, and gives what stands in for its left and right.
+  const FROM = at(800 + 250);
+  const EFFECT = effectExpect({ speed: 0.8, keepPitch: false, pan: -100 });
+  function heard(edit, { effect = false, slips = [], actions = [], clicks } = {}) {
+    const tone = (hz, n, amplitude) => amplitude * Math.sin((2 * Math.PI * hz * n) / RATE + 0.4);
+    let left = new Float32Array(RATE * 2);
+    let right = new Float32Array(RATE * 2);
+    for (let n = 0; n < left.length; n++) {
+      const t = slips.reduce((sum, slip) => (n >= slip.at ? sum - slip.by : sum), n);
+      left[n] = effect ? tone(352, t, 0.287) + tone(528, t, 0.287) : tone(440, n, 0.25);
+      right[n] = effect ? 0 : tone(660, n, 0.25);
+    }
+    [left, right] = edit?.(left, right) ?? [left, right];
+    const span = {
+      fromFrame: FROM,
+      actions,
+      segments: [{ label: 'steady', fromFrame: FROM + at(100), toFrame: FROM + at(1900), expect: effect ? EFFECT : dryExpect() }],
+      left,
+      right,
+      sampleRate: RATE
+    };
+    return lateFrameClick({ ...span, clicks: clicks ?? analyzeSpan(span).clicks, frameOffset: -at(250) });
+  }
+  // `count` empty frames put into the song at `frame`, in each channel of `into`.
+  const putIn = (frame, count = 1, into = [true, true]) => (...channels) =>
+    channels.map((samples, channel) => {
+      if (!into[channel]) return samples;
+      const longer = new Float32Array(samples.length);
+      longer.set(samples.subarray(0, frame));
+      longer.set(samples.subarray(frame, samples.length - count), frame + count);
+      return longer;
+    });
+  const MIDDLE = at(1000);
+  const clickAt = (frame) => ({ frame: FROM + frame, frames: 4, atMs: (frame / RATE) * 1000, allowed: false });
+
+  test('takes one empty frame put into the unchanged song', () => {
+    // As the suite finds its click, and wherever it falls in the tones.
+    assert.equal(heard(putIn(MIDDLE)).emptyFrame, MIDDLE);
+    for (let frame = MIDDLE; frame < MIDDLE + 110; frame += 7) {
+      assert.equal(heard(putIn(frame), { clicks: [clickAt(frame)] })?.emptyFrame, frame);
+    }
+  });
+
+  test('takes nothing else in the unchanged song', () => {
+    const others = {
+      'a frame silenced, not put in': (left, right) => [left, right].map((samples) => samples.fill(0, MIDDLE, MIDDLE + 1)),
+      'two frames': putIn(MIDDLE, 2),
+      'one channel only': putIn(MIDDLE, 1, [true, false]),
+      'a jump in the level': (left, right) => [left, right].map((samples) => samples.map((value, n) => (n < MIDDLE ? value : value / 2))),
+      'the song stopping': (left, right) => [left, right].map((samples) => samples.fill(0, MIDDLE)),
+      'the song starting': (left, right) => [left, right].map((samples) => samples.fill(0, 0, MIDDLE)),
+      'the frame with a click right after it': (left, right) => putIn(MIDDLE)(left, right).map((samples) => samples.map((value, n) => (n < MIDDLE + 60 ? value : -value)))
+    };
+    for (const [name, edit] of Object.entries(others)) {
+      assert.equal(heard(edit), null, name);
+      // The last is told apart by how long its click is.
+      if (!name.startsWith('the frame with')) assert.equal(heard(edit, { clicks: [clickAt(MIDDLE)] }), null, name);
+    }
+    // Nor in silence, where any empty frame could be taken out.
+    const silent = (left, right) => [left.fill(0), right.fill(0)];
+    assert.equal(heard(silent, { clicks: [clickAt(MIDDLE)] }), null);
+  });
+
+  test("takes only a click no action may make, in the first 5 seconds of the graph's output", () => {
+    const click = clickAt(MIDDLE);
+    assert.equal(heard(putIn(MIDDLE), { clicks: [click] }).emptyFrame, MIDDLE);
+    assert.equal(heard(putIn(MIDDLE), { clicks: [{ ...click, allowed: true }] }), null);
+    const { left, right } = { left: new Float32Array(RATE * 2), right: new Float32Array(RATE * 2) };
+    for (let n = 0; n < left.length; n++) left[n] = right[n] = n === MIDDLE ? 0 : 0.25 * Math.sin((2 * Math.PI * 440 * (n < MIDDLE ? n : n - 1)) / RATE + 0.4);
+    const later = (fromFrame) => lateFrameClick({ fromFrame, actions: [], segments: [], clicks: [{ ...click, frame: fromFrame + MIDDLE }], left, right, sampleRate: RATE, frameOffset: 0 });
+    assert.equal(later(at(3900)).emptyFrame, MIDDLE);
+    assert.equal(later(at(4100)), null);
+  });
+
+  test('takes a slip of one frame of the song through the effect', () => {
+    const click = clickAt(MIDDLE);
+    const slip = (by, options = {}) => heard(null, { effect: true, slips: [{ at: MIDDLE, by }], clicks: [click], ...options });
+    assert.deepEqual(slip(1.25), { ...click, emptyFrame: null });
+    // Not another slip, a click with none, or one somewhere else.
+    for (const by of [-1.25, 0.6, 2.5, 8]) assert.equal(slip(by), null, `${by}`);
+    assert.equal(heard(null, { effect: true, clicks: [click] }), null);
+    assert.equal(heard(null, { effect: true, slips: [{ at: MIDDLE + at(100), by: 1.25 }], clicks: [click] }), null);
+    // Nor two, or one that an action could have made.
+    assert.equal(heard(null, { effect: true, slips: [{ at: MIDDLE, by: 1.25 }, { at: MIDDLE + at(150), by: 1.25 }], clicks: [click] }), null);
+    const action = { label: 'a change', startFrame: FROM + MIDDLE - at(20), endFrame: FROM + MIDDLE - at(10) };
+    assert.equal(slip(1.25, { actions: [action] }), null);
   });
 });

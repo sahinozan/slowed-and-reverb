@@ -1168,6 +1168,63 @@ function phaseSlips({ left, right, sampleRate, tones, lateFrame = null, scanFrom
   return events;
 }
 
+// Firefox's late frame where the song itself is heard, unchanged: one frame
+// of exactly 0 in both channels, put in between two frames of the song. With
+// it taken out, the song around it is as smooth as any of it: its largest
+// third difference stays under UNBROKEN (0.0002 at the suite's tones, where a
+// click is over 0.05), and it is heard on both sides. A frame that is
+// silenced, and not put in, leaves a gap in the song when it is taken out.
+// Gives the frame's index, or null.
+const UNBROKEN = 0.001;
+const UNBROKEN_REACH = 24;
+const HEARD = 0.05;
+function emptyFrameAt(left, right, click) {
+  // Each third difference looks back three frames, so the frame alone makes a
+  // click of four at most. A longer one has something else in it.
+  if (click.frames > 4) return null;
+  for (let at = Math.max(UNBROKEN_REACH, click.frame - 3); at <= click.frame && at + UNBROKEN_REACH < left.length; at++) {
+    if (left[at] !== 0 || right[at] !== 0) continue;
+    const heard = [at - UNBROKEN_REACH, at + 1].every((from) =>
+      [left, right].some((samples) => samples.subarray(from, from + UNBROKEN_REACH).some((value) => Math.abs(value) > HEARD))
+    );
+    if (!heard) continue;
+    const unbroken = [left, right].every((samples) => {
+      const around = withoutFrame(samples.subarray(at - UNBROKEN_REACH, at + UNBROKEN_REACH + 1), UNBROKEN_REACH);
+      return around.every((value, i) => i < 3 || Math.abs(thirdDifference(around, i)) < UNBROKEN);
+    });
+    if (unbroken) return at;
+  }
+  return null;
+}
+
+function withoutFrame(samples, at) {
+  const rest = new Float32Array(samples.length - 1);
+  rest.set(samples.subarray(0, at));
+  rest.set(samples.subarray(at + 1), at);
+  return rest;
+}
+
+// The same frame heard through the effect, which smooths it: every tone of
+// `tones` slips by `samples` at the click and nowhere near it (phaseSlips).
+// `from` and `to` are the stretch around the click in which nothing else
+// changes, looked at up to SLIP_REACH_MS either side.
+const SLIP_REACH_MS = 300;
+function slipsAsLateFrame({ left, right, sampleRate, click, tones, samples, from, to, slackMs = 5 }) {
+  const reach = Math.round((SLIP_REACH_MS / 1000) * sampleRate);
+  const start = Math.max(from, click.frame - reach);
+  const end = Math.min(to, click.frame + reach);
+  const events = phaseSlips({
+    left: left.subarray(start, end),
+    right: right.subarray(start, end),
+    sampleRate,
+    tones,
+    lateFrame: { samples, fromMs: -Infinity, toMs: Infinity },
+    scanFromMs: 0
+  });
+  const atMs = ((click.frame - start) / sampleRate) * 1000;
+  return events.length === 1 && events[0].lateFrame && atMs >= events[0].fromMs - slackMs && atMs <= events[0].toMs + slackMs;
+}
+
 module.exports = {
   CLICK_THRESHOLD,
   DRY_LEVEL_TOLERANCE,
@@ -1183,6 +1240,7 @@ module.exports = {
   decodeChannels,
   dominantTone,
   dryRestoration,
+  emptyFrameAt,
   envelope,
   findClicks,
   fitTone,
@@ -1196,11 +1254,13 @@ module.exports = {
   signalProblems,
   silentRuns,
   outsidePauses,
+  slipsAsLateFrame,
   slipsIn,
   soundWallMs,
   unreadEvents,
   spanHealth,
   toneAmplitudes,
   toneNear,
-  windowed
+  windowed,
+  withoutFrame
 };
