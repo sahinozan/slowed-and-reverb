@@ -106,7 +106,7 @@ describe('Playwright configurations', () => {
     "site.spec.js › notices when the popup's choices stop reaching the demo @playback",
     'site.spec.js › the demo plays and pauses, and follows the popup both ways @playback',
     'site.spec.js › the demo song loops @playback',
-    'site.spec.js › the demo starts before the whole song is here where it can, and waits for the rest @playback'
+    'site.spec.js › the demo starts before the whole song is here where it can @playback'
   ];
   const named = (tests, project) => tests
     .filter((run) => run.project === project)

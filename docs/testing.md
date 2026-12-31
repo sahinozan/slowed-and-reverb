@@ -87,8 +87,9 @@ to the popup's frame in CSS still needs a look in Firefox.
 
 It serves `site/` as Cloudflare does and checks, on a desktop and two phone
 widths (the smaller is 320px), that the demo plays, pauses and loops, that
-Chromium starts it before the whole song has arrived, and downloads the whole
-song first, as Firefox does, if that fails, that the popup and the page's speed
+Chromium starts it before the whole song has arrived, but not on a connection
+too slow for it, and downloads the whole song first, as Firefox does, if that
+fails, that the popup and the page's speed
 fader drive it both ways, that the popup's theme colors the page and the next
 one, that the embedded popup is sized to fit and keeps the room the page
 reserved for it, that no page is wider than the window, and that no page

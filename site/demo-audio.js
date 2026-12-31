@@ -39,13 +39,17 @@ window.SRDemo = (function () {
   const listeners = new Set();
 
   function snapshot() {
-    const playing = Boolean(media && !media.paused);
-    // After an early start the song can run out before the rest has arrived.
-    // Going back to its start isn't that.
-    const waiting = startsEarly && playing && !media.seeking && media.readyState < media.HAVE_FUTURE_DATA;
+    const on = Boolean(media && !media.paused);
+    // A song that starts early may not have arrived yet, or can run out, or its
+    // download can break off. Going back to its start isn't that.
+    const silent = startsEarly && on && !media.seeking &&
+      (media.readyState < media.HAVE_FUTURE_DATA || Boolean(media.error));
+    // Once it has played, it can be paused while it waits for the rest.
+    const waiting = silent && media.played.length > 0;
     return {
-      playing: playing && !waiting,
-      loading: loading || waiting,
+      playing: on && !silent,
+      waiting,
+      loading: loading && !waiting,
       error,
       settings: wanted.settings,
       enabled: wanted.enabled
@@ -100,6 +104,10 @@ window.SRDemo = (function () {
     return new Blob([view], { type: 'audio/wav' });
   }
 
+  async function wholeSong() {
+    return URL.createObjectURL(wavBlob(await loadLoop()));
+  }
+
   /* ---- Early start ----------------------------------------------------- */
 
   // Chromium can play the song while it downloads. This only brings the start
@@ -120,20 +128,58 @@ window.SRDemo = (function () {
   // more, which Chromium takes out by itself.
   const LOOP_LEAD_IN = 576 / 44100;
 
+  // Tells, piece by piece, whether the song can start: the rest has to be here
+  // before it's needed, even if the download gets half as fast. The download's
+  // speed is taken from each earlier piece on, and the slowest counts, because
+  // the first pieces can come all at once, from the browser's cache for example.
+  function downloadWatch(size) {
+    const earlier = [];
+    let bytes = 0;
+    return (piece) => {
+      const now = window.performance.now();
+      bytes += piece.length;
+      const speeds = earlier
+        .filter(({ time }) => now - time >= 100)
+        .map((from) => (bytes - from.bytes) / (now - from.time) * 1000);
+      earlier.push({ time: now, bytes });
+      const songSpeed = wanted.enabled ? wanted.settings.speed : 1;
+      return speeds.length > 0 && 2 * (size - bytes) / Math.min(...speeds) < LOOP_SECONDS / songSpeed;
+    };
+  }
+
   // An address that plays the song while it arrives. Given the MP3's own
   // address, Chromium would wait for all of it.
   function songInPieces() {
     const source = new window.MediaSource();
     source.addEventListener('sourceopen', async () => {
+      const player = media;
+      const pieces = [];
       try {
         const buffer = source.addSourceBuffer('audio/mpeg');
         buffer.timestampOffset = -LOOP_LEAD_IN;
         buffer.appendWindowEnd = LOOP_SECONDS;
+        const handOver = async () => {
+          for (const piece of pieces.splice(0)) {
+            buffer.appendBuffer(piece);
+            await new Promise((resolve) => buffer.addEventListener('updateend', resolve, { once: true }));
+          }
+        };
+
         const response = await fetchLoop();
+        const canStart = downloadWatch(Number(response.headers.get('content-length')) || Infinity);
+        let started = false;
+        let played = false;
+        let ranOut = false;
         for await (const piece of response.body) {
-          buffer.appendBuffer(piece);
-          await new Promise((resolve) => buffer.addEventListener('updateend', resolve, { once: true }));
+          pieces.push(piece);
+          started ||= canStart(piece);
+          // If the song runs out all the same, it stops once and not again and
+          // again: it goes on when all of it is here.
+          if (player.readyState >= player.HAVE_FUTURE_DATA) played = true;
+          else if (played) ranOut = true;
+          if (started && !ranOut) await handOver();
         }
+        await handOver();
         source.endOfStream();
       } catch {
         // The <audio> element reports it as its error.
@@ -368,13 +414,18 @@ window.SRDemo = (function () {
       media.addEventListener('waiting', emit);
       media.addEventListener('playing', emit);
       // The download broke off, or the browser can't use what arrived.
-      media.addEventListener('error', ({ target }) => {
-        const stopped = !target.paused;
-        target.pause();
-        // A start() that still waited for the song has just been told.
-        if (loading) return;
+      media.addEventListener('error', async ({ target }) => {
+        // A start() that still waits for the song goes on by itself.
+        if (loading) target.pause();
+        if (loading || target !== media) return;
+        // Until all of the song is here, the visitor can still press pause.
+        emit();
+        const whole = target.paused ? null : await wholeSong().catch(() => null);
+        if (loading || target !== media) return;
+        const goesOn = !target.paused;
         giveUpEarlyStart();
-        if (stopped) play();
+        loopUrl = whole;
+        if (goesOn) play();
       });
     }
 
@@ -460,7 +511,7 @@ window.SRDemo = (function () {
   }
 
   async function start() {
-    if (!loopUrl) loopUrl = startsEarly ? songInPieces() : URL.createObjectURL(wavBlob(await loadLoop()));
+    if (!loopUrl) loopUrl = startsEarly ? songInPieces() : await wholeSong();
     if (!pipeline) buildPipeline();
     await context.resume();
     applyNow();
@@ -470,6 +521,8 @@ window.SRDemo = (function () {
       await media.play();
     } catch (reason) {
       if (!startsEarly || reason.name === 'NotAllowedError') throw reason;
+      // Paused again while it waited for the rest of the song.
+      if (media.played.length > 0 && !media.error) return;
       giveUpEarlyStart();
       await start();
     }

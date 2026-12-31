@@ -118,11 +118,19 @@ const test = base.extend({
         const hold = holds.get(pathname);
         if (!hold) return serve(request, response);
         hold.arrived();
-        if (hold.after) {
+        if (hold.after !== undefined) {
           const body = fs.readFileSync(path.join(__dirname, '..', '..', 'site', pathname));
           response.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': body.length, 'cache-control': 'no-store' });
-          response.write(body.subarray(0, hold.after));
-          hold.released.then(() => (hold.drop ? request.socket.destroy() : response.end(body.subarray(hold.after))));
+          let sent = 0;
+          hold.send = (bytes) => response.write(body.subarray(sent, sent += bytes));
+          hold.send(hold.atOnce ? hold.after : 0);
+          const sending = setInterval(() => hold.send(sent < hold.after ? 5_000 : 200), 50);
+          response.on('close', () => clearInterval(sending));
+          hold.released.then(() => {
+            clearInterval(sending);
+            if (hold.drop) request.socket.destroy();
+            else response.end(body.subarray(sent));
+          });
           return;
         }
         if (hold.drop) return request.socket.destroy();
@@ -144,22 +152,26 @@ const test = base.extend({
   // `hold(pathname)` makes the server hold back its answers to that address,
   // the real file, until `release()`, 10 seconds or the test's end; with
   // `{ drop: true }`, it drops their connections instead. With `{ after }`, it
-  // sends that many bytes of the song first, and holds or drops the rest at
-  // `release()`. `arrived` resolves when the first request reaches the server.
+  // sends that many bytes of the song first, five times as fast as it plays or
+  // `atOnce`, then goes on five times slower than it plays, and sends or drops
+  // the rest at `release()`; `send(bytes)` sends some of it at once. `arrived`
+  // resolves when the first request reaches the server.
   hold: async ({ siteServer }, use) => {
     const releases = [];
-    await use((pathname, { drop = false, after = 0 } = {}) => {
+    await use((pathname, { drop = false, after, atOnce = false } = {}) => {
       let arrived;
       let release;
       const entry = {
         drop,
         after,
+        atOnce,
         arrived: () => arrived(),
         released: new Promise((resolve) => { release = resolve; })
       };
       const timer = setTimeout(() => hold.release(), 10_000);
       const hold = {
         arrived: new Promise((resolve) => { arrived = resolve; }),
+        send: (bytes) => entry.send(bytes),
         release() {
           clearTimeout(timer);
           if (siteServer.holds.get(pathname) === entry) siteServer.holds.delete(pathname);
@@ -510,32 +522,91 @@ test(`the demo plays and pauses, and follows the popup both ways ${PLAYBACK}`, a
   await expect(page.locator('#play-error')).toBeHidden();
 });
 
-// On a slow connection Chromium starts the song with what has arrived. When
-// that runs out, the page shows it's waiting instead of looking as if it plays.
-// Every other browser waits for the whole song first.
-test(`the demo starts before the whole song is here where it can, and waits for the rest ${PLAYBACK}`, async ({ page, siteUrl, hold, browserName }) => {
+// Chromium starts the song with what has arrived. Every other browser waits for
+// the whole song first.
+test(`the demo starts before the whole song is here where it can ${PLAYBACK}`, async ({ page, siteUrl, hold, browserName }) => {
   await openHome(page, siteUrl);
-  // About 3 seconds of 24: the rest comes only at release().
-  const rest = hold(SONG, { after: 60_000 });
-  const play = page.locator('#play');
-  let stopped = 0;
+  const rest = hold(SONG, { after: 200_000 });
   if (browserName === 'chromium') {
     await expectDemoPlays(page);
-    await expect(play, 'the play button shows waiting').toBeDisabled();
-    stopped = (await media(page)).time;
-    expect(stopped).toBeLessThan(4);
+    rest.release();
   } else {
-    await play.click();
+    await page.locator('#play').click();
     await rest.arrived;
-    await expect(play, 'the play button shows waiting').toBeDisabled();
+    await expect(page.locator('#play')).toBeDisabled();
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
+    rest.release();
+    await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
   }
-  await expect(play).toHaveAttribute('aria-pressed', 'false');
-
-  rest.release();
-  await expect(play).toHaveAttribute('aria-pressed', 'true');
-  await expect(play).toBeEnabled();
-  await expect.poll(async () => (await media(page)).time).toBeGreaterThan(stopped + 0.25);
+  const { time } = await media(page);
+  await expect.poll(async () => (await media(page)).time).toBeGreaterThan(time + 0.25);
   await expect(page.locator('#play-error')).toBeHidden();
+});
+
+// When the song arrives slower than it plays, it must not play in bursts.
+test.describe('on a connection slower than the song', () => {
+  test.skip(({ browserName }) => browserName !== 'chromium', 'only Chromium starts early');
+
+  const SLOW = { 'from the start': { after: 0 }, 'after a first burst': { after: 60_000, atOnce: true } };
+  for (const [name, how] of Object.entries(SLOW)) {
+    test(`the demo starts late and plays through when it's slow ${name}`, async ({ page, siteUrl, hold }) => {
+      await openHome(page, siteUrl);
+      await page.evaluate(() => {
+        window.__states = [];
+        window.SRDemo.subscribe(({ playing, waiting }) => window.__states.push(waiting ? 'waiting' : playing ? 'playing' : 'off'));
+      });
+      const rest = hold(SONG, how);
+      await page.locator('#play').click();
+      await rest.arrived;
+      await page.waitForTimeout(2_000);
+      await expect(page.locator('#play')).toBeDisabled();
+      expect(await page.evaluate(() => window.__states)).not.toContain('playing');
+
+      rest.release();
+      await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'true');
+      await expect.poll(async () => (await media(page)).time).toBeGreaterThan(0.5);
+      expect(await page.evaluate(() => window.__states)).not.toContain('waiting');
+    });
+  }
+
+  test('the demo stops once and can be paused when it turns slow', async ({ page, siteUrl, hold }) => {
+    await openHome(page, siteUrl);
+    const play = page.locator('#play');
+    const time = async () => (await media(page)).time;
+    const expectWaiting = async () => {
+      await expect(play).toHaveAttribute('aria-busy', 'true', { timeout: 10_000 });
+      await expect(play).toHaveAttribute('aria-label', 'Pause the demo song');
+      await expect(play).toBeEnabled();
+      await expect(play).toBeFocused();
+    };
+    // About 2 seconds of 24, then slowly.
+    const rest = hold(SONG, { after: 40_000 });
+    await expectDemoPlays(page);
+    await expectWaiting();
+    const stopped = await time();
+    expect(stopped).toBeGreaterThan(1.5);
+    // Two more seconds of the song don't start it again: all of it has to come.
+    rest.send(40_000);
+    await page.waitForTimeout(1_000);
+    expect(await time()).toBe(stopped);
+
+    // Twice, as the second pause comes while the song waits to go on.
+    for (const pause of ['first', 'second']) {
+      await page.keyboard.press('Enter');
+      await expect(play, `${pause} pause`).toHaveAttribute('aria-pressed', 'false');
+      await expect(play, `${pause} pause`).toHaveAttribute('aria-busy', 'false');
+      await expect(play, `${pause} pause`).toBeEnabled();
+      await expect(page.locator('#play-error')).toBeHidden();
+      await page.keyboard.press('Enter');
+      await expectWaiting();
+    }
+
+    rest.release();
+    await expect(play).toHaveAttribute('aria-busy', 'false');
+    await expect(play).toHaveAttribute('aria-pressed', 'true');
+    await expect(play).toBeFocused();
+    await expect.poll(time).toBeGreaterThan(stopped + 0.25);
+  });
 });
 
 // Each time, the song has to come the way it does in every other browser:
@@ -603,7 +674,7 @@ test.describe('an early start that fails', () => {
 
   test('goes on with the whole song when the download breaks off', async ({ page, siteUrl, guard, hold }) => {
     await openHome(page, siteUrl);
-    const first = hold(SONG, { after: 240_000, drop: true });
+    const first = hold(SONG, { after: 100_000, drop: true });
     await expectDemoPlays(page);
     // No connection for the whole song either: the page says so.
     const second = hold(SONG, { drop: true });
@@ -618,9 +689,31 @@ test.describe('an early start that fails', () => {
     await expectWholeSong(page);
   });
 
+  test('can be paused while the whole song loads after the download broke off', async ({ page, siteUrl, guard, hold }) => {
+    await openHome(page, siteUrl);
+    const play = page.locator('#play');
+    const first = hold(SONG, { after: 100_000, drop: true });
+    await expectDemoPlays(page);
+    const second = hold(SONG);
+    first.release();
+    await second.arrived;
+    await expect(play).toHaveAttribute('aria-busy', 'true');
+    await expect(play).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(play).toHaveAttribute('aria-pressed', 'false');
+    second.release();
+    await page.waitForFunction(() => window.__playback.steps.some(({ step, ended }) => step === 'decode the song' && ended));
+    await page.waitForTimeout(300);
+    await expect(play).toHaveAttribute('aria-pressed', 'false');
+    await page.keyboard.press('Enter');
+    await expectWholeSong(page);
+    await expect(play).toBeFocused();
+    expect(guard.take().filter(notTheDownload)).toEqual([]);
+  });
+
   test('goes on with the whole song when the download breaks off during a pause', async ({ page, siteUrl, guard, hold }) => {
     await openHome(page, siteUrl);
-    const first = hold(SONG, { after: 240_000, drop: true });
+    const first = hold(SONG, { after: 100_000, drop: true });
     await expectDemoPlays(page);
     await page.locator('#play').click();
     await expect(page.locator('#play')).toHaveAttribute('aria-pressed', 'false');
@@ -641,7 +734,7 @@ test(`the demo song loops ${PLAYBACK}`, async ({ page, siteUrl, guard }) => {
   await expectDemoPlays(page);
   await page.evaluate(() => {
     window.__waited = 0;
-    window.SRDemo.subscribe(({ loading }) => { window.__waited += Number(loading); });
+    window.SRDemo.subscribe(({ loading, waiting }) => { window.__waited += Number(loading || waiting); });
   });
   const time = async () => (await media(page)).time;
   for (const lap of [1, 2]) {
