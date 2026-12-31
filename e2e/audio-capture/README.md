@@ -104,7 +104,7 @@ one number (`initialFrameLabel`) where the native clock confirms it.
 ## What it checks
 
 `firefox-sleep.js`, part of the Firefox suite, records nothing. It pauses a
-song until the YouTube engine's audio context sleeps, with a sound output that
+song until the engine's audio context sleeps, with a sound output that
 takes 1.5 seconds to open (a preference Firefox has for this), and checks that
 the song, the next one and a seek start only once it is open, also when the
 extension is turned off meanwhile, and that a song goes on without an output
