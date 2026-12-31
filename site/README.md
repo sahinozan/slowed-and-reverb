@@ -72,8 +72,9 @@ is described in `assets/audio/CREDITS.txt`.
 because an `<audio>` element does not loop MP3 without a gap. In Chromium it
 starts earlier: there the script hands the browser the MP3 in pieces, as soon
 as they arrive fast enough for the rest to be here in time. If the download
-slows down so much that the song runs out, it goes on once the rest is here.
-If anything fails, the script loads the whole song as in every other browser.
+slows down so much that the song runs out, it goes on once the rest arrives
+fast enough again. If anything fails, the script loads the whole song as in
+every other browser.
 
 A new song needs a new file name, because browsers keep the old file for a week
 (`_headers`). Two numbers in the script change with it, and

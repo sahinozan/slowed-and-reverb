@@ -128,14 +128,15 @@ window.SRDemo = (function () {
   // more, which Chromium takes out by itself.
   const LOOP_LEAD_IN = 576 / 44100;
 
-  // Tells, piece by piece, whether the song can start: the rest has to be here
-  // before it's needed, even if the download gets half as fast. The download's
-  // speed is taken from each earlier piece on, and the slowest counts, because
-  // the first pieces can come all at once, from the browser's cache for example.
+  // Tells, piece by piece, whether the song can play from `position` on: the
+  // rest has to be here before it's needed, even if the download gets half as
+  // fast. The download's speed is taken from each earlier piece on, and the
+  // slowest counts, because the first pieces can come all at once, from the
+  // browser's cache for example.
   function downloadWatch(size) {
     const earlier = [];
     let bytes = 0;
-    return (piece) => {
+    return (piece, position) => {
       const now = window.performance.now();
       bytes += piece.length;
       const speeds = earlier
@@ -143,7 +144,8 @@ window.SRDemo = (function () {
         .map((from) => (bytes - from.bytes) / (now - from.time) * 1000);
       earlier.push({ time: now, bytes });
       const songSpeed = wanted.enabled ? wanted.settings.speed : 1;
-      return speeds.length > 0 && 2 * (size - bytes) / Math.min(...speeds) < LOOP_SECONDS / songSpeed;
+      const secondsLeft = (LOOP_SECONDS - position) / songSpeed;
+      return speeds.length > 0 && 2 * (size - bytes) / Math.min(...speeds) < secondsLeft;
     };
   }
 
@@ -169,15 +171,15 @@ window.SRDemo = (function () {
         const canStart = downloadWatch(Number(response.headers.get('content-length')) || Infinity);
         let started = false;
         let played = false;
-        let ranOut = false;
         for await (const piece of response.body) {
           pieces.push(piece);
-          started ||= canStart(piece);
-          // If the song runs out all the same, it stops once and not again and
-          // again: it goes on when all of it is here.
+          const canPlay = canStart(piece, player.currentTime);
+          // If the song runs out all the same, it doesn't go on with each piece,
+          // stopping again and again: it has to be able to start once more.
           if (player.readyState >= player.HAVE_FUTURE_DATA) played = true;
-          else if (played) ranOut = true;
-          if (started && !ranOut) await handOver();
+          else if (played) started = played = false;
+          started ||= canPlay;
+          if (started) await handOver();
         }
         await handOver();
         source.endOfStream();
@@ -511,7 +513,15 @@ window.SRDemo = (function () {
   }
 
   async function start() {
-    if (!loopUrl) loopUrl = startsEarly ? songInPieces() : await wholeSong();
+    if (startsEarly && !loopUrl) {
+      try {
+        loopUrl = songInPieces();
+      } catch {
+        // The MediaSource can't be made: an add-on can replace it, for example.
+        giveUpEarlyStart();
+      }
+    }
+    if (!loopUrl) loopUrl = await wholeSong();
     if (!pipeline) buildPipeline();
     await context.resume();
     applyNow();

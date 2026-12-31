@@ -43,8 +43,9 @@ const PLAYBACK = '@playback';
 // colors, and Firefox stops loading the old one if it hasn't arrived yet.
 const ICON = '/assets/icon.svg';
 
-// The demo's song.
+// The demo's song, and the play button's class while it waits for more of it.
 const SONG = '/assets/audio/start-again-loop.mp3';
+const WAITING = /\bwaiting\b/;
 
 // Runs in every page the tests open: tells the guard each time the page
 // changes its icon's address, with the theme's logo colors (styles.css) at
@@ -124,7 +125,8 @@ const test = base.extend({
           let sent = 0;
           hold.send = (bytes) => response.write(body.subarray(sent, sent += bytes));
           hold.send(hold.atOnce ? hold.after : 0);
-          const sending = setInterval(() => hold.send(sent < hold.after ? 5_000 : 200), 50);
+          hold.sendMore = (bytes, each) => Object.assign(hold, { after: sent + bytes, each });
+          const sending = setInterval(() => hold.send(sent < hold.after ? hold.each : 200), 50);
           response.on('close', () => clearInterval(sending));
           hold.released.then(() => {
             clearInterval(sending);
@@ -154,8 +156,9 @@ const test = base.extend({
   // `{ drop: true }`, it drops their connections instead. With `{ after }`, it
   // sends that many bytes of the song first, five times as fast as it plays or
   // `atOnce`, then goes on five times slower than it plays, and sends or drops
-  // the rest at `release()`; `send(bytes)` sends some of it at once. `arrived`
-  // resolves when the first request reaches the server.
+  // the rest at `release()` or after 25 seconds; `send(bytes)` sends some of it
+  // at once, and `sendMore(bytes, each)` sends it in pieces, 20 a second.
+  // `arrived` resolves when the first request reaches the server.
   hold: async ({ siteServer }, use) => {
     const releases = [];
     await use((pathname, { drop = false, after, atOnce = false } = {}) => {
@@ -164,14 +167,16 @@ const test = base.extend({
       const entry = {
         drop,
         after,
+        each: 5_000,
         atOnce,
         arrived: () => arrived(),
         released: new Promise((resolve) => { release = resolve; })
       };
-      const timer = setTimeout(() => hold.release(), 10_000);
+      const timer = setTimeout(() => hold.release(), after === undefined ? 10_000 : 25_000);
       const hold = {
         arrived: new Promise((resolve) => { arrived = resolve; }),
         send: (bytes) => entry.send(bytes),
+        sendMore: (bytes, each) => entry.sendMore(bytes, each),
         release() {
           clearTimeout(timer);
           if (siteServer.holds.get(pathname) === entry) siteServer.holds.delete(pathname);
@@ -569,23 +574,28 @@ test.describe('on a connection slower than the song', () => {
     });
   }
 
+  const expectWaiting = async (page) => {
+    const play = page.locator('#play');
+    await expect(play).toHaveClass(WAITING, { timeout: 10_000 });
+    await expect(play).toHaveAttribute('aria-label', 'Pause the demo song');
+    await expect(play).toHaveAttribute('aria-pressed', 'true');
+    // JAWS, for one, may leave out what is marked busy.
+    await expect(play).not.toHaveAttribute('aria-busy');
+    await expect(play).toBeEnabled();
+    await expect(play).toBeFocused();
+  };
+
   test('the demo stops once and can be paused when it turns slow', async ({ page, siteUrl, hold }) => {
     await openHome(page, siteUrl);
     const play = page.locator('#play');
     const time = async () => (await media(page)).time;
-    const expectWaiting = async () => {
-      await expect(play).toHaveAttribute('aria-busy', 'true', { timeout: 10_000 });
-      await expect(play).toHaveAttribute('aria-label', 'Pause the demo song');
-      await expect(play).toBeEnabled();
-      await expect(play).toBeFocused();
-    };
-    // About 2 seconds of 24, then slowly.
-    const rest = hold(SONG, { after: 40_000 });
+    // About 4 seconds of 24, then slowly.
+    const rest = hold(SONG, { after: 80_000 });
     await expectDemoPlays(page);
-    await expectWaiting();
+    await expectWaiting(page);
     const stopped = await time();
-    expect(stopped).toBeGreaterThan(1.5);
-    // Two more seconds of the song don't start it again: all of it has to come.
+    expect(stopped).toBeGreaterThan(3.5);
+    // Two more seconds of the song don't start it again: it would soon stop.
     rest.send(40_000);
     await page.waitForTimeout(1_000);
     expect(await time()).toBe(stopped);
@@ -594,18 +604,50 @@ test.describe('on a connection slower than the song', () => {
     for (const pause of ['first', 'second']) {
       await page.keyboard.press('Enter');
       await expect(play, `${pause} pause`).toHaveAttribute('aria-pressed', 'false');
-      await expect(play, `${pause} pause`).toHaveAttribute('aria-busy', 'false');
+      await expect(play, `${pause} pause`).not.toHaveClass(WAITING);
       await expect(play, `${pause} pause`).toBeEnabled();
       await expect(page.locator('#play-error')).toBeHidden();
       await page.keyboard.press('Enter');
-      await expectWaiting();
+      await expectWaiting(page);
     }
 
     rest.release();
-    await expect(play).toHaveAttribute('aria-busy', 'false');
+    await expect(play).not.toHaveClass(WAITING);
     await expect(play).toHaveAttribute('aria-pressed', 'true');
     await expect(play).toBeFocused();
     await expect.poll(time).toBeGreaterThan(stopped + 0.25);
+  });
+
+  test('the demo goes on after a hiccup before the whole song is here', async ({ page, siteUrl, hold }) => {
+    await openHome(page, siteUrl);
+    const rest = hold(SONG, { after: 80_000 });
+    await expectDemoPlays(page);
+    await expectWaiting(page);
+    const { time } = await media(page);
+    // As fast as at first, but the last quarter isn't sent.
+    rest.sendMore(280_000, 5_000);
+    await expect.poll(async () => (await media(page)).time).toBeGreaterThan(time + 0.25);
+    await expect(page.locator('#play')).not.toHaveClass(WAITING);
+  });
+
+  // What is left of the song then lasts for a few seconds only, so the download
+  // has to be faster than it had to be for the start.
+  test("the demo doesn't stop again and again near the song's end", async ({ page, siteUrl, hold }) => {
+    await openHome(page, siteUrl);
+    const rest = hold(SONG, { after: 80_000 });
+    await expectDemoPlays(page);
+    rest.send(260_000);
+    await page.waitForFunction(() => window.__playback.played[0].buffered.end(0) > 16.5);
+    await page.evaluate(() => { window.__playback.played[0].currentTime = 16; });
+    await expectWaiting(page);
+    const { time: stopped } = await media(page);
+    expect(stopped).toBeGreaterThan(16);
+    // As fast as the song plays: enough for the start, but not here.
+    rest.sendMore(60_000, 1_000);
+    await page.waitForTimeout(2_000);
+    expect((await media(page)).time).toBe(stopped);
+    rest.release();
+    await expect.poll(async () => (await media(page)).time).toBeGreaterThan(stopped + 0.25);
   });
 });
 
@@ -625,6 +667,14 @@ test.describe('an early start that fails', () => {
 
   const FAILURES = {
     'the browser has no MediaSource': () => { delete window.MediaSource; },
+    "a MediaSource can't be made": () => {
+      window.MediaSource = class extends window.MediaSource {
+        constructor() {
+          super();
+          throw new Error('Refused by the test');
+        }
+      };
+    },
     'the MediaSource refuses the song': () => {
       window.MediaSource.prototype.addSourceBuffer = () => { throw new Error('Refused by the test'); };
     },
@@ -697,7 +747,7 @@ test.describe('an early start that fails', () => {
     const second = hold(SONG);
     first.release();
     await second.arrived;
-    await expect(play).toHaveAttribute('aria-busy', 'true');
+    await expect(play).toHaveClass(WAITING);
     await expect(play).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(play).toHaveAttribute('aria-pressed', 'false');
@@ -738,8 +788,12 @@ test(`the demo song loops ${PLAYBACK}`, async ({ page, siteUrl, guard }) => {
   });
   const time = async () => (await media(page)).time;
   for (const lap of [1, 2]) {
-    await page.evaluate(() => { window.__playback.played[0].currentTime = 23.5; });
-    await expect.poll(time, `lap ${lap}`).toBeGreaterThan(23.5);
+    const jumped = await page.evaluate(() => {
+      const [song] = window.__playback.played;
+      song.currentTime = 23.5;
+      return song.currentTime;
+    });
+    expect(jumped, `lap ${lap}`).toBe(23.5);
     await expect.poll(time, `lap ${lap}`).toBeLessThan(10);
     const start = await time();
     await expect.poll(time, `lap ${lap}`).toBeGreaterThan(start + 0.25);

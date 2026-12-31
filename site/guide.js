@@ -29,7 +29,8 @@
     play.setAttribute('aria-pressed', String(on));
     // Not `disabled`: that would take the keyboard's focus off the button.
     play.setAttribute('aria-disabled', String(state.loading));
-    play.setAttribute('aria-busy', String(state.waiting));
+    // Not `aria-busy`: a screen reader may leave out what is busy.
+    play.classList.toggle('waiting', state.waiting);
     play.setAttribute('aria-label', on ? 'Pause the demo song' : 'Play the demo song');
     playError.textContent = PLAY_ERRORS[state.error] || '';
     playError.hidden = !state.error;
