@@ -2,11 +2,12 @@
 
 // A song after a long pause, in the installed Firefox: the part of
 // npm run test:audio:firefox that records nothing (firefox-regression.js
-// loads it, and it also runs by itself with node --test). The YouTube engine lets
-// its audio context sleep then, and holds the player until the sound output
-// is open again (hold in extension/youtube-main.js), so that the song loses
-// nothing and never stands still for good. The unit tests say when, with a
-// player and a context of their own; here it goes through Firefox's.
+// loads it, and it also runs by itself with node --test). Both engines let
+// their audio context sleep then, and hold the player until the sound output
+// is open again (hold in extension/youtube-main.js and spotify-main.js), so
+// that the song loses nothing and never stands still for good. The unit tests
+// say when, with a player and a context of their own; here it goes through
+// Firefox's.
 //
 // Firefox has a preference that makes every sound output slow to open, as
 // headphones are, and one for its volume, which is 0 here: nothing is heard.
@@ -22,8 +23,14 @@ const { startTrialServer } = require('./fixture');
 const { ENGINE_SETTINGS, applyThroughExtension, clickStart, prepareTrialExtension, root, waitFor } = require('./harness');
 
 const SPEED = ENGINE_SETTINGS.speed;
-// The engine waits five minutes for this, and players three seconds for it.
-const SLEEP_SOON = { file: 'youtube-main.js', find: 'FIREFOX ? 300000 : 60000', replace: 'FIREFOX ? 1000 : 60000', label: 'sleeps after a second' };
+const SITES = {
+  YouTube: { url: 'youtubeUrl', file: 'youtube-main.js', holds: 'if (holdPlayers()) sleep();', only: 'if (true) sleep();' },
+  Spotify: { url: 'spotifyUrl', file: 'spotify-main.js', holds: 'if (hold(pipeline)) sleep(pipeline);', only: 'if (true) sleep(pipeline);' }
+};
+// The engines wait five minutes for this, and players three seconds for it.
+const SLEEP_SOON = Object.values(SITES).map(({ file }) => (
+  { file, find: 'FIREFOX ? 300000 : 60000', replace: 'FIREFOX ? 1000 : 60000', label: 'sleeps after a second' }
+));
 const SLOW_MS = 1500;
 const TOO_SLOW_MS = 6000;
 const HOLD_MS = 3000;
@@ -86,13 +93,22 @@ function defineSleep(title, slowMs, run) {
     });
 
     function copy(name, ...mutations) {
-      return prepareTrialExtension(path.join(tempRoot, name), browser.target, { mutations: [SLEEP_SOON, ...mutations] }).extensionDir;
+      return prepareTrialExtension(path.join(tempRoot, name), browser.target, { mutations: [...SLEEP_SOON, ...mutations] }).extensionDir;
     }
 
-    async function playingSong() {
+    async function playingSong(site) {
       const page = await browser.newPage('about:blank');
       await page.evaluateOnNewDocument(watchContext);
-      await page.goto(`${server.youtubeUrl}long`);
+      await page.goto(`${server[SITES[site].url]}long`);
+      if (site === 'Spotify') {
+        // Registered by the extension for the page, which the first load can
+        // come before.
+        await waitFor(async () => {
+          if (await page.evaluate(() => window.__slowedReverbSpotifyMain === true)) return true;
+          await page.reload();
+          return false;
+        }, 10_000, "the extension's registered Spotify engine never ran in the page");
+      }
       await clickStart(page);
       const applied = await applyThroughExtension(page, ENGINE_SETTINGS, true);
       assert.equal(applied?.success, true, JSON.stringify(applied));
@@ -133,70 +149,81 @@ function defineSleep(title, slowMs, run) {
 }
 
 defineSleep('a song after a long pause, with a slow sound output', SLOW_MS, ({ browser, copy, playingSong }) => {
-  test('goes on where it was, and so do the next song and a seek while it waits', async () => {
-    const song = await playingSong();
-    let from = await song.sleeps();
-    await song.start();
-    await song.playsFrom(from);
+  for (const site of Object.keys(SITES)) {
+    test(`${site}: goes on where it was, and so do the next song and a seek while it waits`, async () => {
+      const song = await playingSong(site);
+      let from = await song.sleeps();
+      await song.start();
+      await song.playsFrom(from);
 
-    // As YouTube loads a song, around the speed it reads.
-    await song.sleeps();
-    await song.page.evaluate(() => {
-      const player = document.getElementById('player');
-      player.src = '/tone-b-long.wav';
-      const speed = player.playbackRate;
-      player.load();
-      player.playbackRate = speed;
-      window.watch.start();
+      // As YouTube loads a song, around the speed it reads.
+      await song.sleeps();
+      await song.page.evaluate(() => {
+        const player = document.getElementById('player');
+        player.src = '/tone-b-long.wav';
+        const speed = player.playbackRate;
+        player.load();
+        player.playbackRate = speed;
+        window.watch.start();
+      });
+      await song.playsFrom(0);
+
+      // As Spotify seeks, with the player held still by the page too.
+      await song.sleeps();
+      await song.start();
+      from = 7;
+      await song.page.evaluate(async (at) => {
+        const player = document.getElementById('player');
+        const speed = player.playbackRate;
+        player.playbackRate = 0;
+        player.currentTime = at;
+        await new Promise((resolve) => player.addEventListener('seeked', resolve, { once: true }));
+        player.playbackRate = speed;
+      }, from);
+      await song.playsFrom(from);
+      await song.page.close();
     });
-    await song.playsFrom(0);
 
-    await song.sleeps();
-    await song.start();
-    from = 7;
-    await song.page.evaluate((at) => { document.getElementById('player').currentTime = at; }, from);
-    await song.playsFrom(from);
-    await song.page.close();
-  });
+    test(`${site}: goes on when the extension is turned off while it waits`, async () => {
+      const song = await playingSong(site);
+      const from = await song.sleeps();
+      await song.start();
+      await browser.disable();
+      await song.playsFrom(from, 1);
+      await browser.enable();
+      await song.page.close();
+    });
+  }
 
-  test('goes on when the extension is turned off while it waits', async () => {
-    const song = await playingSong();
-    const from = await song.sleeps();
-    await song.start();
-    await browser.disable();
-    await song.playsFrom(from, 1);
-    await browser.enable();
-    await song.page.close();
-  });
-
-  test('control: loses its beginning when the engine lets the context sleep without holding it', async () => {
-    await browser.useExtension(copy('control', {
-      file: 'youtube-main.js',
-      find: 'if (holdPlayers()) sleep();',
-      replace: 'if (true) sleep();',
-      label: 'no hold'
-    }));
-    const song = await playingSong();
-    const from = await song.sleeps();
-    await song.start();
-    const { ran } = await song.until((now) => now.ran, 'the context never ran');
-    console.log(`  ${Math.round((ran.at - from) * 1000)} ms lost`);
-    assert.ok(ran.at - from > (SLOW_MS / 1000) * SPEED * 0.5, `only ${ran.at - from} s lost`);
-    await song.page.close();
+  test('controls: lose the beginning when an engine lets the context sleep without holding the player', async () => {
+    await browser.useExtension(copy('control', ...Object.values(SITES).map(({ file, holds, only }) => (
+      { file, find: holds, replace: only, label: 'no hold' }
+    ))));
+    for (const site of Object.keys(SITES)) {
+      const song = await playingSong(site);
+      const from = await song.sleeps();
+      await song.start();
+      const { ran } = await song.until((now) => now.ran, 'the context never ran');
+      console.log(`  ${site}: ${Math.round((ran.at - from) * 1000)} ms lost`);
+      assert.ok(ran.at - from > (SLOW_MS / 1000) * SPEED * 0.5, `only ${ran.at - from} s lost`);
+      await song.page.close();
+    }
   });
 });
 
 defineSleep('a song after a long pause, with a sound output that takes too long', TOO_SLOW_MS, ({ playingSong }) => {
-  test('goes on without it after three seconds', async () => {
-    const song = await playingSong();
-    const from = await song.sleeps();
-    await song.start();
-    const moved = await song.until(({ at }) => at > from + 0.05, 'the song stood still');
-    console.log(`  moved after ${Math.round(moved.afterMs)} ms`);
-    assert.equal(moved.ran, null);
-    assert.ok(moved.afterMs > HOLD_MS * 0.9 && moved.afterMs < HOLD_MS + 1500, `${moved.afterMs} ms`);
-    assert.deepEqual([moved.speed, moved.told], [SPEED, SPEED]);
-    await song.until(({ ran }) => ran, 'the context never ran', TOO_SLOW_MS + 5000);
-    await song.page.close();
-  });
+  for (const site of Object.keys(SITES)) {
+    test(`${site}: goes on without it after three seconds`, async () => {
+      const song = await playingSong(site);
+      const from = await song.sleeps();
+      await song.start();
+      const moved = await song.until(({ at }) => at > from + 0.05, 'the song stood still');
+      console.log(`  moved after ${Math.round(moved.afterMs)} ms`);
+      assert.equal(moved.ran, null);
+      assert.ok(moved.afterMs > HOLD_MS * 0.9 && moved.afterMs < HOLD_MS + 1500, `${moved.afterMs} ms`);
+      assert.deepEqual([moved.speed, moved.told], [SPEED, SPEED]);
+      await song.until(({ ran }) => ran, 'the context never ran', TOO_SLOW_MS + 5000);
+      await song.page.close();
+    });
+  }
 });
