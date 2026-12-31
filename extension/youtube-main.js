@@ -156,9 +156,11 @@
   // When it was last all right: running for a song, just woken or changed.
   let fineAt = 0;
   // Only in Firefox: whether captured players are held while the context
-  // sleeps, the speed to give each of them back, and the limit on their wait.
+  // sleeps, the speed to give each of them back, the one each got back last,
+  // and the limit on their wait.
   let holding = false;
   const heldSpeeds = new Map();
+  const freedSpeeds = new WeakMap();
   let waitTimer = null;
 
   let currentSettings = { ...NEUTRAL_SETTINGS };
@@ -450,11 +452,20 @@
   function giveBack(media) {
     const speed = heldSpeeds.get(media);
     if (!heldSpeeds.delete(media)) return;
+    freedSpeeds.set(media, speed);
     if (Object.getOwnPropertyDescriptor(media, 'playbackRate')?.get === heldSpeed.get) {
       delete media.playbackRate;
     }
     // It isn't 0 when another song has just been loaded, at normal speed.
     if (nativeSpeed.get.call(media) === 0) nativeSpeed.set.call(media, speed);
+  }
+
+  // Another extension that read the 0 can put it back long after the hold, and
+  // the song would stand still for good. Looked for with every check on the
+  // bridge, so that two scripts that disagree don't go around in circles.
+  function undoZero(media) {
+    const speed = freedSpeeds.get(media);
+    if (speed && nativeSpeed.get.call(media) === 0) nativeSpeed.set.call(media, speed);
   }
 
   // Ends the wait, and holds no player again until the context has run: with
@@ -518,6 +529,7 @@
   // whatever else stops the context there, a song plays on without it.
   function tendInFirefox() {
     const now = window.performance.now();
+    if (!holding) [...activePipelines.keys()].forEach(undoZero);
     if (asleep) {
       // A speed set past heldSpeed since the last check ends a player's hold.
       if (somethingPlays()) wake();

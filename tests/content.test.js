@@ -2389,9 +2389,11 @@ describe('content script audio processing', () => {
       pause(harness);
       await harness.letTimePass(OVER_FIVE_MINUTES);
       isHeld(harness, SPEED);
+      assert.deepEqual(heard, []);
       setFromOutside(harness, 1.5);
       await harness.letTimePass(300);
       isHeld(harness, 1.5);
+      assert.deepEqual(heard, [1.5]);
 
       // Just before the song starts, with no event that says so.
       const open = openLater(harness);
@@ -2407,6 +2409,41 @@ describe('content script audio processing', () => {
       await open();
       isFree(harness, 1.4);
       assert.ok(!heard.includes(0), String(heard));
+    });
+
+    test('gives a song its speed again when another extension puts back the 0 it read', async (t) => {
+      const { harness, open } = await waitingInFirefox(t);
+      const read = realSpeed(harness);
+      await open();
+      isFree(harness, SPEED);
+      setFromOutside(harness, read);
+      await harness.letTimePass(300);
+      isFree(harness, SPEED);
+
+      // Also onto the next song, and with no sound output.
+      pause(harness);
+      await harness.letTimePass(OVER_FIVE_MINUTES);
+      harness.context.held = NEVER;
+      load(harness);
+      await play(harness);
+      await harness.letTimePass(3100);
+      isFree(harness, SPEED);
+      setFromOutside(harness, read);
+      await harness.letTimePass(300);
+      isFree(harness, SPEED);
+    });
+
+    test("leaves a player alone that the engine hasn't taken", async (t) => {
+      const harness = await asleepInFirefox(t);
+      const other = harness.window.document.createElement('audio');
+      harness.window.document.body.append(other);
+      setPlayer(other, { paused: true, ended: false });
+      load(harness, other);
+      setPlayer(other, { paused: false });
+      tell(harness, 'play', other);
+      await harness.letTimePass(5000);
+      assert.equal(harness.context.sources.length, 1);
+      isFree(harness, 1, other);
     });
 
     test('holds a player that comes during the sleep, and frees one that goes', async (t) => {
@@ -2512,6 +2549,10 @@ describe('content script audio processing', () => {
       await harness.letTimePass(OVER_FIVE_MINUTES);
       isFree(harness, SPEED);
       assert.deepEqual(harness.context.asked, []);
+      // Nor does the engine wait for it once the extension is gone.
+      await harness.turnOff();
+      await harness.letTimePass(300);
+      assert.equal(harness.bridgeTimer(), undefined);
     });
   });
 
