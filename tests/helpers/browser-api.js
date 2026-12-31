@@ -4,20 +4,22 @@ function clone(value) {
   return value === undefined ? undefined : structuredClone(value);
 }
 
+// Like the browser's events: a listener is there once, however often it is
+// added.
 function createEvent() {
   const listeners = [];
 
   return {
     listeners,
     addListener(listener) {
-      listeners.push(listener);
+      if (!listeners.includes(listener)) listeners.push(listener);
     },
     removeListener(listener) {
       const index = listeners.indexOf(listener);
       if (index >= 0) listeners.splice(index, 1);
     },
     async emit(...args) {
-      for (const listener of listeners) await listener(...args);
+      for (const listener of [...listeners]) await listener(...args);
     }
   };
 }
@@ -59,6 +61,63 @@ class StorageArea {
   }
 }
 
+// A YouTube tab as the browser keeps it, for a test to pass on as `page`: the
+// extension's scripts in it, which answer as content.js does, and its icon.
+function createYouTubePage(start = {}) {
+  const page = {
+    // The audio engine (youtube-main.js), and content.js, which answers.
+    engine: false,
+    bridge: false,
+    // Whether the browser lets the extension put scripts into the page.
+    accessible: true,
+    enabled: false,
+    settings: null,
+    // The changes that have reached the engine.
+    changes: [],
+    // What the toolbar shows: the manifest's icon, the one for off, until the
+    // tab is given one.
+    icon: 'off',
+    // The page loads, or another one does: the scripts are gone, and so is
+    // the icon the tab was given.
+    load() {
+      Object.assign(page, { engine: false, bridge: false, enabled: false, icon: 'off' });
+    },
+    executeScript({ files }) {
+      if (!page.accessible) throw new Error('Cannot access contents of the page');
+      if (files.includes('youtube-main.js')) page.engine = true;
+      if (files.includes('content.js')) page.bridge = true;
+    },
+    setIcon({ path }) {
+      page.icon = path[16].includes('-off') ? 'off' : 'on';
+    },
+    answer(message) {
+      if (!page.bridge) {
+        throw new Error('Could not establish connection. Receiving end does not exist.');
+      }
+      if (!page.engine) {
+        return { success: false, enabled: false, blocked: true, blockReason: 'unsupported' };
+      }
+      if (message.type === 'UPDATE_AUDIO') {
+        page.changes.push(clone(message));
+        Object.assign(page, { enabled: message.enabled, settings: clone(message.settings) });
+      } else if (message.type === 'YOUTUBE_PERMISSION_REVOKED') {
+        page.enabled = false;
+      }
+      return {
+        success: true,
+        enabled: page.enabled,
+        settings: page.settings,
+        blocked: false,
+        live: false,
+        playerDetected: true,
+        processingActive: page.enabled,
+        pending: false
+      };
+    }
+  };
+  return Object.assign(page, start);
+}
+
 function createBrowserApi(options = {}) {
   const events = {
     command: createEvent(),
@@ -90,6 +149,7 @@ function createBrowserApi(options = {}) {
     action: {
       async setIcon(details) {
         calls.icons.push(clone(details));
+        await options.page?.setIcon(details);
       }
     },
     commands: { onCommand: events.command },
@@ -119,6 +179,7 @@ function createBrowserApi(options = {}) {
       async executeScript(details) {
         calls.executeScript.push(clone(details));
         if (options.executeScriptError) throw options.executeScriptError;
+        options.page?.executeScript(details);
       },
       async getRegisteredContentScripts(filter = {}) {
         const ids = filter.ids ? new Set(filter.ids) : null;
@@ -178,7 +239,7 @@ function createBrowserApi(options = {}) {
       async sendMessage(tabId, message) {
         calls.tabMessages.push({ tabId, message: clone(message) });
         if (options.onTabMessage) return options.onTabMessage(tabId, message);
-        return null;
+        return options.page?.answer(message) ?? null;
       }
     }
   };
@@ -242,4 +303,4 @@ async function waitFor(condition, timeoutMs = 3000) {
   }
 }
 
-module.exports = { createBrowserApi, dispatchRuntimeMessage, flushPromises, waitFor };
+module.exports = { createBrowserApi, createYouTubePage, dispatchRuntimeMessage, flushPromises, waitFor };

@@ -34,10 +34,21 @@ still reaches the tab. With the popup open it reports a keyboard shortcut to
 the background script and checks that the popup shows what the shortcut did;
 no key pressed in a test reaches the browser's shortcuts, so pressing a real
 one with the popup open is checked by hand. It opens the popup on a page that
-is still loading and checks that the popup says so after five seconds, with
-no reload offered, and shows the tab once the page has loaded. The popup there is a page in a
-tab, not the browser's popup window, so closing the real one is still checked
-by hand.
+is still loading, changes the speed there, and checks that the player gets it
+once it comes, also when the popup has been closed meanwhile. On a page of
+which nothing has come yet, it checks that the popup says so after five
+seconds, with no reload offered, and shows the tab once the page has loaded.
+It checks that the extension listens to the tabs only while one has the
+effect, and that the effect is back after a reload. The popup there is a page
+in a tab, not the browser's popup window, so closing the real one is still
+checked by hand.
+
+It also checks that a change of a setting puts the scripts into a page only
+when they are missing, also after the page has loaded again and after the
+extension was turned off and on, and that the toolbar icon stays right
+throughout. The browser doesn't tell which icon a tab has, so a badge set with
+each icon stands in for it. It pauses a song until the audio context sleeps,
+with the page's clock moved on, and checks that the song plays on afterward.
 
 ## The extension in Firefox
 
@@ -49,11 +60,10 @@ unchanged path; it does the same again after turning the extension back on
 and removing it. It checks that Spotify's own speed resets cause no silent
 gaps. It also updates an earlier version with a YouTube page open, and with a
 Spotify page open before turning the extension off and on, and checks that
-each old engine stays off until the page is reloaded. It checks that a script
-injection waiting for a page that is still loading ends once the page has
-loaded or been replaced by another, which the popup's notice for a loading
-page counts on; the popup itself can't be opened in this test. It can't hear
-the audio.
+each old engine stays off until the page is reloaded. It turns the effect on
+in a page that is still loading, as the popup does (the popup itself can't be
+opened in this test), and checks that the player gets it once the page has
+loaded, or in the page that has taken its place. It can't hear the audio.
 
 Before its tests it prints which Firefox it started, how long Firefox took to
 open its WebDriver BiDi port and what Firefox printed meanwhile; when Firefox
@@ -91,13 +101,19 @@ to the popup's frame in CSS still needs a look in Firefox.
 ### The website
 
 It serves `site/` as Cloudflare does and checks, on a desktop and two phone
-widths (the smaller is 320px), that the demo plays and pauses, that the popup and the page's speed
+widths (the smaller is 320px), that the demo plays, pauses and loops, that
+Chromium starts it before the whole song has arrived, but not on a connection
+too slow for it, and downloads the whole song first, as Firefox does, if that
+fails, that the popup and the page's speed
 fader drive it both ways, that the popup's theme colors the page and the next
 one, that the embedded popup is sized to fit and keeps the room the page
 reserved for it, that no page is wider than the window, and that no page
 requests anything from another site, WebSockets included, or reports an error.
-The browsers are muted, so this checks that the song's clock moves, not how it
-sounds.
+It also checks that the browser turns the cassette's reels without the page
+asking for a frame, that the song plays where it can't turn them, and that the
+demo's audio context is suspended a minute after a pause and plays on from
+there, also from the keyboard. The browsers are muted, so this checks that the
+song's clock moves, not how it sounds.
 
 Each playing test attaches `demo-playback.json`: each step the demo took to
 play (fetching and decoding the song, resuming the audio context, starting the
@@ -152,10 +168,9 @@ only with one. On Linux that is a PulseAudio or PipeWire sink; CI's Ubuntu
 jobs start a PulseAudio null sink.
 
 GitHub's Windows runners have no sound device, so CI's Windows job sets
-`SLOWED_REVERB_UI_FIREFOX_PLAYBACK=omit` and the two tests tagged `@playback`
-(the demo playing, and its control for the popup's choices not reaching the
-demo) run there in Chromium only; every other website test runs in both
-engines on both systems.
+`SLOWED_REVERB_UI_FIREFOX_PLAYBACK=omit` and the tests tagged `@playback`
+(those in which Firefox plays the demo) run there in Chromium only; every other
+website test runs in both engines on both systems.
 
 ## What stays manual
 

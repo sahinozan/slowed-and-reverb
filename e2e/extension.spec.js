@@ -297,16 +297,53 @@ test('shows in the open popup what a shortcut did', async ({ extension }) => {
   await expect(popup.locator('#reverb-slider')).toHaveValue('0');
 });
 
-// A page that is still loading hasn't stopped responding: the scripts the
-// popup puts into it wait for it to load. The popup says so when it has
-// waited five seconds, and counts on the browser ending that wait once the
-// page has loaded (issue #183).
-test('says that a page is still loading, and shows the tab once it has loaded', async ({ extension }) => {
-  const url = `${extension.fixtureUrl}held?loading`;
+async function openHeldPage(extension, path) {
+  const url = `${extension.fixtureUrl}${path}`;
   const page = await extension.context.newPage();
   const loaded = page.goto(url);
   await page.waitForURL(url, { waitUntil: 'commit' });
   const tab = await fixtureTab(extension.serviceWorker, url);
+  return { page, loaded, tab };
+}
+
+// The scripts go into a page while it loads, so the popup can be used right
+// away, and what is chosen there is what the player gets when it comes.
+for (const [name, closes] of [
+  ['with the popup left open', false],
+  ['with the popup closed before the page has loaded', true]
+]) {
+  test(`can be used while a page is still loading, ${name}`, async ({ extension }) => {
+    const { page, loaded, tab } = await openHeldPage(extension, `held?usable-${closes}`);
+    const popup = await openPopupPage(extension, tab.id);
+    const speed = popup.getByRole('spinbutton', { name: 'Exact speed' });
+    const notice = popup.locator('#blocked-banner');
+    await expect(popup.locator('#power-toggle')).toBeChecked();
+    await expect(speed).toHaveValue('0.80');
+    await expect(notice).toContainText('This page is still loading.');
+
+    await popup.getByRole('button', { name: 'Faster by 0.01x' }).click();
+    await expect(speed).toHaveValue('0.81');
+    // The tab has the change once the background script has kept it.
+    await expect
+      .poll(() => extension.serviceWorker.evaluate(async (id) => (await recallTabState(id, (await chrome.tabs.get(id)).url))?.settings.speed, tab.id))
+      .toBe(0.81);
+    expect(await page.evaluate(() => [document.readyState, document.getElementById('player')])).toEqual(['loading', null]);
+
+    if (closes) await popup.close();
+    extension.letHeldPagesLoad();
+    await loaded;
+    await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.81);
+    if (!closes) await expect(notice).toBeHidden();
+  });
+}
+
+// A page that is still loading hasn't stopped responding. The scripts the
+// popup puts into it wait until there is some of it, which can take longer
+// than the five seconds the popup waits. It then says that the page is
+// loading, and counts on the browser ending the scripts' wait once the page
+// has come (issue #183).
+test('says that a page is still loading, and shows the tab once it has loaded', async ({ extension }) => {
+  const { page, loaded, tab } = await openHeldPage(extension, 'silent?loading');
 
   const popup = await openPopupPage(extension, tab.id);
   await expect(popup.locator('#blocked-banner-text')).toHaveText('This page is still loading.', { timeout: 10_000 });
@@ -320,6 +357,76 @@ test('says that a page is still loading, and shows the tab once it has loaded', 
   await expect(popup.locator('#power-toggle')).toBeChecked();
   await expect(popup.getByRole('spinbutton', { name: 'Exact speed' })).toHaveValue('0.80');
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+});
+
+// What background.js counts on: a page keeps its scripts until it is loaded
+// again. The browser doesn't tell which icon a tab has, but it keeps and
+// drops a tab's badge text together with the icon, so here each icon that is
+// set leaves its name as the badge.
+test('puts the scripts into a page and sets the icon only when that is needed', async ({ extension }) => {
+  const { serviceWorker } = extension;
+  const url = `${extension.fixtureUrl}?changes`;
+  const page = await extension.context.newPage();
+  await page.goto(url);
+  const player = page.locator('#player');
+  await expect(player).toHaveJSProperty('readyState', 4);
+  const { id } = await fixtureTab(serviceWorker, url);
+
+  await serviceWorker.evaluate(() => {
+    const { scripting, action } = chrome;
+    const [executeScript, setIcon] = [scripting.executeScript, action.setIcon];
+    globalThis.asked = { scripts: 0, icons: 0 };
+    scripting.executeScript = (details) => {
+      asked.scripts++;
+      return executeScript(details);
+    };
+    action.setIcon = async (details) => {
+      asked.icons++;
+      await setIcon(details);
+      const text = details.path[16].includes('-off') ? 'off' : 'on';
+      await action.setBadgeText({ tabId: details.tabId, text });
+    };
+    globalThis.stopCounting = () => Object.assign(scripting, { executeScript }) && Object.assign(action, { setIcon });
+  });
+  const change = async (speed, enabled = true) => {
+    const result = await serviceWorker.evaluate(
+      ({ id, url, speed, enabled }) => queueTabApply(id, url, { speed }, enabled),
+      { id, url: page.url(), speed, enabled }
+    );
+    expect(result.success).toBe(true);
+    await expect(player).toHaveJSProperty('playbackRate', enabled ? speed : 1);
+  };
+  const asked = () => serviceWorker.evaluate(() => ({ ...asked }));
+  const icon = () => serviceWorker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), id);
+
+  try {
+    await change(0.8);
+    expect(await icon()).toBe('on');
+    for (const speed of [0.85, 0.9, 0.95]) await change(speed);
+    // The second time is when the page is asked for its icon, a second later.
+    await expect.poll(asked).toEqual({ scripts: 2, icons: 2 });
+
+    // Loaded again, the page has the settings back, and so has the tab its icon.
+    await page.reload();
+    await expect(player).toHaveJSProperty('playbackRate', 0.95);
+    await expect.poll(icon).toBe('on');
+    await change(0.9);
+    expect(await icon()).toBe('on');
+
+    // To another page and back, with a change on each as soon as it is there.
+    await page.goto(`${url}-elsewhere`);
+    await change(0.85);
+    await expect.poll(icon).toBe('on');
+    await page.goBack();
+    await change(0.8);
+    await expect.poll(icon).toBe('on');
+
+    await change(0.8, false);
+    expect(await icon()).toBe('off');
+  } finally {
+    await serviceWorker.evaluate(() => stopCounting());
+    await page.close();
+  }
 });
 
 test("answers Spotify's turn-on with the effect running on a playing song", async ({
@@ -358,7 +465,107 @@ test("answers Spotify's turn-on with the effect running on a playing song", asyn
   const again = await update(true);
   expect(again).toMatchObject({ success: true, processingActive: true, pending: false });
   await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+
+  // The song starting again is no news to the background script. The one
+  // report is of the effect turned off after it.
+  await extension.serviceWorker.evaluate(() => {
+    globalThis.reports = [];
+    chrome.runtime.onMessage.addListener((message) => {
+      if (message.type === 'CONTENT_STATE_CHANGED') globalThis.reports.push(message.enabled);
+    });
+  });
+  await page.evaluate(async () => {
+    const player = document.getElementById('player');
+    for (let count = 0; count < 3; count++) {
+      player.pause();
+      const playing = new Promise((resolve) => {
+        player.addEventListener('playing', resolve, { once: true });
+      });
+      await player.play();
+      await playing;
+    }
+  });
+  await update(false);
+  await expect
+    .poll(() => extension.serviceWorker.evaluate(() => globalThis.reports))
+    .toEqual([false]);
 });
+
+// The engines let their audio context sleep once nothing has played for a
+// minute. A player whose sound goes into a sleeping context stands still in
+// Chromium, so a song that didn't wake it would stay silent. The unit tests
+// say when it sleeps and wakes, with a context of their own; here Chromium's
+// goes through it. The page's clock is moved on a minute, the player's isn't.
+for (const [site, main, isolated] of [
+  ['YouTube', 'youtube-main.js', ['settings.js', 'content.js']],
+  ['Spotify', 'spotify-main.js', ['spotify-bridge.js']]
+]) {
+  test(`${site}: a song plays on after the audio context has slept`, async ({ extension }) => {
+    const url = `${extension.fixtureUrl}?sleep-${site}`;
+    const page = await extension.context.newPage();
+    await page.clock.install();
+    await page.addInitScript(() => {
+      window.contexts = [];
+      window.AudioContext = class extends window.AudioContext {
+        constructor(...args) {
+          super(...args);
+          window.contexts.push(this);
+        }
+      };
+    });
+    await page.goto(url);
+    await expect(page.locator('#player')).toHaveJSProperty('readyState', 4);
+    const tab = await fixtureTab(extension.serviceWorker, url);
+    await extension.serviceWorker.evaluate(async ({ tabId, main, isolated }) => {
+      const target = { tabId };
+      await chrome.scripting.executeScript({ target, files: [main], world: 'MAIN' });
+      await chrome.scripting.executeScript({ target, files: isolated });
+    }, { tabId: tab.id, main, isolated });
+    const settings = {
+      speed: 0.8, reverb: 40, echo: 0, pan: 0, width: 100,
+      keepPitch: false, saturation: 0, eqLow: 0, eqMid: 0, eqHigh: 0
+    };
+    const update = (enabled) =>
+      extension.serviceWorker.evaluate(
+        ({ tabId, enabled, settings }) =>
+          chrome.tabs.sendMessage(tabId, { type: 'UPDATE_AUDIO', enabled, settings }),
+        { tabId: tab.id, enabled, settings }
+      );
+    const states = () => page.evaluate(() => window.contexts.map(({ state }) => state));
+    const time = () => page.evaluate(() => document.getElementById('player').currentTime);
+    const pause = () => page.evaluate(() => document.getElementById('player').pause());
+    // The time a player reports creeps on a little before it stands still, so
+    // it has to move further than that.
+    const playsOn = async () => {
+      await expect.poll(states).toEqual(['running']);
+      const from = await time();
+      await expect.poll(async () => Math.abs((await time()) - from)).toBeGreaterThan(0.2);
+    };
+
+    await playLooped(page);
+    await update(true);
+    await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+    await playsOn();
+    await page.clock.fastForward('02:00');
+    await playsOn();
+
+    await pause();
+    await page.clock.fastForward('01:00');
+    await expect.poll(states).toEqual(['suspended']);
+    await playLooped(page);
+    await playsOn();
+
+    // Turned off asleep, which waits for the next song.
+    await pause();
+    await page.clock.fastForward('01:00');
+    await expect.poll(states).toEqual(['suspended']);
+    await update(false);
+    await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 1);
+    expect(await states()).toEqual(['suspended']);
+    await playLooped(page);
+    await playsOn();
+  });
+}
 
 async function playLooped(page) {
   await page.evaluate(async () => {
@@ -462,6 +669,40 @@ for (const [update, rollback] of [
   });
 }
 
+// Chromium starts the extension's script for every tab event it listens to, on
+// any site. This reads what the browser says the script listens to: the script
+// itself never stops here, as Playwright is attached to it.
+test('listens to the tabs only while one has the effect, and restores it after a reload', async ({
+  extension
+}) => {
+  const { context, serviceWorker } = extension;
+  const url = `${extension.fixtureUrl}?followed`;
+  const listensTo = () =>
+    serviceWorker.evaluate(() =>
+      ['onUpdated', 'onActivated', 'onRemoved'].filter((name) => chrome.tabs[name].hasListeners())
+    );
+  const page = await context.newPage();
+  // The tabs of the tests before this one, some with the effect on.
+  for (const open of context.pages()) if (open !== page) await open.close();
+  await expect.poll(listensTo).toEqual([]);
+
+  await page.goto(url);
+  const popup = await openPopupPage(extension, (await fixtureTab(serviceWorker, url)).id);
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+  expect(await listensTo()).toEqual(['onUpdated', 'onActivated', 'onRemoved']);
+  await page.reload();
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
+
+  await popup.reload();
+  await expect(popup.getByLabel('Toggle audio effects')).toBeChecked();
+  await popup.locator('.header-power .switch-slider').click();
+  await expect(page.locator('#player')).toHaveJSProperty('playbackRate', 1);
+  await expect.poll(listensTo).toEqual(['onActivated', 'onRemoved']);
+  await page.close();
+  await expect.poll(listensTo).toEqual([]);
+  expect(await serviceWorker.evaluate(() => chrome.storage.session.get())).toEqual({});
+});
+
 // This test turns the extension off and on again, which replaces its service
 // worker, so it stays last in the file.
 test('puts the audio back when the extension is turned off in the browser', async ({
@@ -530,4 +771,13 @@ test('puts the audio back when the extension is turned off in the browser', asyn
   } finally {
     await setEnabled(true);
   }
+
+  // Back on, the extension can't reach the content.js it had in the page, so
+  // the next change puts the scripts in again, next to the engine still there.
+  const change = ({ tabId, url, settings }) => queueTabApply(tabId, url, settings, true);
+  await expect.poll(() => extension.context.serviceWorkers().length).toBe(1);
+  const [serviceWorker] = extension.context.serviceWorkers();
+  const result = await serviceWorker.evaluate(change, { tabId: youtubeTab.id, url: youtubeUrl, settings });
+  expect(result.success).toBe(true);
+  await expect(youtube.locator('#player')).toHaveJSProperty('playbackRate', 0.8);
 });

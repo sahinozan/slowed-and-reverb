@@ -62,8 +62,7 @@ function addTestDriver(extensionDir) {
   );
   fs.writeFileSync(
     path.join(extensionDir, 'e2e-background.js'),
-    `const injections = new Map();
-browser.runtime.onMessage.addListener((message, sender) => {
+    `browser.runtime.onMessage.addListener((message, sender) => {
   if (message?.type !== 'E2E_DRIVE') return;
   const target = { tabId: sender.tab.id };
   // What the extension itself has registered, for a failure's message.
@@ -73,23 +72,33 @@ browser.runtime.onMessage.addListener((message, sender) => {
   if (message.site === 'youtube') {
     return queueTabApply(sender.tab.id, sender.tab.url, message.settings, true);
   }
-  // A new tab on a page that is still loading, with the first script
-  // injection the popup makes into a tab under way; then what the tab is
-  // doing and whether that injection has ended; and the tab going to
-  // another page, or closing.
-  if (message.site === 'injection') {
+  // A new tab on a page that is still loading, with the effect turned on
+  // there as the popup does it; then what the tab is doing and how its
+  // player plays; and the tab going to another page, or closing.
+  if (message.site === 'loading-tab') {
     const { url } = message.state;
     return browser.tabs.create({ url, active: false }).then(async (tab) => {
-      // The injection is into the page the tab has by then.
+      // The scripts go into the page the tab has by then.
       while ((await browser.tabs.get(tab.id)).url !== url) await new Promise((resolve) => setTimeout(resolve, 25));
-      injections.set(tab.id, false);
-      const ended = () => injections.set(tab.id, true);
-      browser.scripting.executeScript({ target: { tabId: tab.id }, files: ['youtube-main.js'], world: 'MAIN' }).then(ended, ended);
-      return tab.id;
+      const result = await queueTabApply(tab.id, url, message.settings, true);
+      return { tabId: tab.id, success: result.success, status: (await browser.tabs.get(tab.id)).status };
     });
   }
-  if (message.site === 'injection-state') {
-    return browser.tabs.get(message.state.tabId).then((tab) => ({ status: tab.status, ended: injections.get(tab.id) }));
+  if (message.site === 'tab-playback') {
+    const { tabId } = message.state;
+    // Neither can be asked while one page gives way to another.
+    const askPage = (asked) => asked.catch(() => null);
+    return Promise.all([
+      browser.tabs.get(tabId).then(async (tab) => ({ ...tab, remembered: await recallTabState(tabId, tab.url) })),
+      askPage(browser.scripting.executeScript({ target: { tabId }, func: () => document.getElementById('player')?.playbackRate })),
+      askPage(browser.tabs.sendMessage(tabId, { type: 'GET_STATE' }))
+    ]).then(([tab, player, state]) => ({
+      status: tab.status,
+      rate: player?.[0].result ?? null,
+      active: state?.processingActive ?? false,
+      enabled: state?.enabled ?? false,
+      remembered: tab.remembered?.enabled ?? false
+    }));
   }
   if (message.site === 'tab-goes') {
     const { tabId, url } = message.state;
@@ -614,50 +623,47 @@ for (const [update, rollback] of UPDATES) {
   });
 }
 
-// The popup's look at a tab that is still loading waits in a script
-// injection, which waits for the page. After five seconds the popup says
-// that the page is loading, and it counts on the browser ending that wait:
-// when the page has loaded, to show the tab, and when the page has been
-// replaced by another, to look again (lookAtTab and showTabNotAnswering in
-// popup.js). Firefox's popup can't be opened here, so this checks the wait
-// itself.
-test('ends a script injection that waits for a page once the page has loaded or been replaced in Firefox', async () => {
+// The popup puts the scripts into a page while it loads, so that it can be
+// used at once. Firefox does that as soon as the page's first bytes are
+// there, before it has a player, a body or even a root element, and the
+// effect has to reach the player that comes later. A page can also give way
+// to another one as it loads; the effect is then restored there, as after a
+// reload. Firefox's popup can't be opened here, so this does what it does.
+test('turns the effect on in a page that is still loading in Firefox', async () => {
   assert.equal((await browser.installExtension(extensionDir)).id, EXTENSION_ID);
   const page = await browser.newPage();
-  await page.goto(`${server.url}?injection`);
+  await page.goto(`${server.url}?loading`);
   const ask = async (site, state) => {
     const reply = await drive(page, site, state, DETAIL_TIMEOUT_MS);
     if (reply.error !== undefined) assert.fail(`${site}: ${reply.error}; ${await firefoxSays()}`);
     return reply.result;
   };
-  const waiting = async (name) => {
-    const tabId = await ask('injection', { url: `${server.url}held?${name}` });
-    // Long enough for an injection that waited for nothing to have ended.
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.deepEqual(await ask('injection-state', { tabId }), { status: 'loading', ended: false });
+  const turnsOn = async (name) => {
+    const { tabId, ...told } = await ask('loading-tab', { url: `${server.url}held?${name}` });
+    assert.deepEqual(told, { success: true, status: 'loading' });
     return tabId;
   };
-  const ends = async (tabId, when) => {
+  const plays = async (tabId, when) => {
     let state;
     await waitFor(
       async () => {
-        state = await ask('injection-state', { tabId });
-        return state.ended && state.status === 'complete';
+        state = await ask('tab-playback', { tabId });
+        return state.status === 'complete' && state.rate === SETTINGS.speed && state.active && state.enabled && state.remembered;
       },
       5_000,
-      `the injection was still waiting, or the tab still loading, when the page had ${when}`,
+      `the player didn't get the effect when the page had ${when}`,
       () => JSON.stringify(state)
     );
     await ask('tab-goes', { tabId });
   };
 
-  const loads = await waiting('loads');
+  const loads = await turnsOn('loads');
   server.letGo();
-  await ends(loads, 'loaded');
+  await plays(loads, 'loaded');
 
-  const replaced = await waiting('replaced');
+  const replaced = await turnsOn('replaced');
   await ask('tab-goes', { tabId: replaced, url: `${server.url}?elsewhere` });
-  await ends(replaced, 'been replaced');
+  await plays(replaced, 'been replaced');
 
   await browser.uninstallExtension(EXTENSION_ID);
   await page.close();

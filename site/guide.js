@@ -25,13 +25,17 @@
   });
 
   SRDemo.subscribe((state) => {
-    play.setAttribute('aria-pressed', String(state.playing));
-    play.disabled = state.loading;
-    play.setAttribute('aria-label', state.playing ? 'Pause the demo song' : 'Play the demo song');
+    const on = state.playing || state.waiting;
+    play.setAttribute('aria-pressed', String(on));
+    // Not `disabled`: that would take the keyboard's focus off the button.
+    play.setAttribute('aria-disabled', String(state.loading));
+    // Not `aria-busy`: a screen reader may leave out what is busy.
+    play.classList.toggle('waiting', state.waiting);
+    play.setAttribute('aria-label', on ? 'Pause the demo song' : 'Play the demo song');
     playError.textContent = PLAY_ERRORS[state.error] || '';
     playError.hidden = !state.error;
   });
-  play.addEventListener('click', () => SRDemo.toggle());
+  play.addEventListener('click', () => { if (!SRDemo.state.loading) SRDemo.toggle(); });
 
   // In one column the popup sits above the text and scrolls away. It is only
   // switched while some of it is on screen, so a change the reader cannot see

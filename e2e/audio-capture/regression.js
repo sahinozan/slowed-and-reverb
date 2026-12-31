@@ -808,6 +808,44 @@ function defineRegression(browser) {
       return problems;
     }
 
+    // The reverb coming into use while the song plays: for the first time,
+    // when the engine builds it, and again after a song that started without
+    // it, when the engine had taken it out of the graph. Each time it is put
+    // into the graph, which must not click, and it has to be there: when the
+    // song stops, it rings on.
+    async function reverbInUseCheck(site, name) {
+      const page = await openSite(site);
+      const span = await beginSpan(page, name);
+      const reverb = { ...EFFECT, reverb: 60 };
+      const off = { ...reverb, speed: 1 };
+      const started = { clicks: true, silenceMs: Infinity };
+      const ringsOn = async (when) => {
+        await act(span, `stop the song ${when}`, started, () => pageActions.pause(page));
+        await hold(span, `after the song ${when}`, { channels: [{ minRms: 0.005 }, { maxRms: 0.001 }] }, { settleMs: 50, holdMs: 400 });
+      };
+      await hold(span, 'without reverb', effectExpect(EFFECT), { settleMs: 0 });
+      await act(span, 'turn off', settingsChange(target, EFFECT, off), () => applyThroughExtension(page, EFFECT, false));
+      await hold(span, 'off', dryExpect());
+      await act(span, 'turn on with reverb', settingsChange(target, off, reverb), () => applyThroughExtension(page, reverb, true));
+      await hold(span, 'with reverb', effectExpect(reverb), { settleMs: 1000 });
+      await ringsOn('with reverb');
+      await act(span, 'play again', started, () => pageActions.play(page));
+      await hold(span, 'playing again', effectExpect(reverb), { settleMs: 1000 });
+      await act(span, 'turn off again', settingsChange(target, reverb, off), () => applyThroughExtension(page, reverb, false));
+      await hold(span, 'off again', dryExpect());
+      await act(span, 'stop and play while off', started, async () => {
+        await pageActions.pause(page);
+        return pageActions.play(page);
+      });
+      await hold(span, 'playing while off', dryExpect(), { settleMs: 1000 });
+      await act(span, 'turn on again', settingsChange(target, off, reverb), () => applyThroughExtension(page, reverb, true));
+      await hold(span, 'on again', effectExpect(reverb), { settleMs: 1000 });
+      await ringsOn('with reverb again');
+      const problems = await finishSpan(span);
+      await closePage(page);
+      return problems;
+    }
+
     // Turning the effect on while the song plays: the engine routes the
     // playing player into a new graph, and the recording starts with that
     // graph, so the whole change is heard. The span goes on until
@@ -1186,6 +1224,12 @@ function defineRegression(browser) {
       });
     }
     for (const site of sites) {
+      test(`the reverb coming into use while the song plays: ${site}`, async () => {
+        const name = `reverb-in-use-${site}`;
+        assertClean(name, await guarded(name, () => reverbInUseCheck(site, name)));
+      });
+    }
+    for (const site of sites) {
       test(`turning the effect on while the song plays: ${site}`, async () => {
         const name = `first-enable-${site}`;
         assertClean(name, await guarded(name, () => firstEnableCheck(site, name)));
@@ -1239,6 +1283,7 @@ function defineRegression(browser) {
     // engine it was put back into, each on its own (controlVerdict in
     // history.js).
     const runCheck = {
+      'the reverb coming into use': (id, site) => reverbInUseCheck(site, `${id}-${site}`),
       transitions: (id, site, copy, { changes }) => transitionsCheck(site, `${id}-${site}`, { only: changes }),
       "Spotify's speed resets": (id) => spotifyResetsCheck(`${id}-spotify`),
       'a speed request during a waiting change': (id) => spotifyResetsCheck(`${id}-spotify`),

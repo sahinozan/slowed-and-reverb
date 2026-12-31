@@ -141,7 +141,6 @@ function installPopupBrowserMock({
   };
 
   window.chrome = {
-    action: { setIcon: async () => {} },
     permissions: {
       contains: async () => siteAccess,
       request: async () => {
