@@ -662,7 +662,7 @@ async function handleTabUpdated(tabId, changeInfo, tab) {
 // Until it has seen that, and when anything goes wrong, it listens to all.
 function listenToTabs() {
   api.tabs.onRemoved.addListener(handleTabRemoved);
-  // Firefox has no such event.
+  // Only Chromium gives a tab a new id. Firefox need not have the event.
   api.tabs.onReplaced?.addListener(handleTabReplaced);
   api.tabs.onActivated.addListener(handleTabActivated);
   api.tabs.onUpdated.addListener(handleTabUpdated);

@@ -727,6 +727,15 @@ describe('popup behavior', () => {
     assert.equal(audioUpdates(harness).length, 0);
   });
 
+  test('leaves the icon off while the effect waits for a song', async (t) => {
+    const harness = await createPopupHarness({
+      contentState: { enabled: true, settings: SLOWED, blocked: false, live: false, processingActive: false, pending: true }
+    });
+    t.after(() => close(harness));
+    assert.equal(harness.window.document.getElementById('power-toggle').checked, true);
+    assert.deepEqual(harness.calls.icons, []);
+  });
+
   test('has the background script set the icon, so that a later change sets it right', async (t) => {
     const page = createYouTubePage({ engine: true, bridge: true, enabled: true, settings: SLOWED });
     const harness = await createPopupHarness({ page });

@@ -1197,6 +1197,23 @@ describe('background service worker', () => {
       assert.deepEqual(Object.keys(harness.session.data), ['tabState:9']);
     });
 
+    test('goes on with the other tabs when the state of one with a new id is lost', async () => {
+      const other = { 'tabState:9': stored(true)['tabState:7'] };
+      const harness = begin({ session: { ...stored(true), ...other } });
+      const set = harness.session.set.bind(harness.session);
+      harness.session.set = async () => { throw new Error('storage is full'); };
+      harness.events.tabReplaced.emit(8, 7);
+      await settle();
+      harness.session.set = set;
+      assert.deepEqual(harness.session.data, other);
+      const remembered = await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'GET_TAB_STATE', url: YOUTUBE },
+        { tab: { id: 9, url: YOUTUBE } }
+      );
+      assert.equal(remembered.enabled, true);
+    });
+
     test('forgets a tab that closes just as it gets a new id', async () => {
       const harness = begin({ session: stored(true) });
       harness.events.tabReplaced.emit(8, 7);
