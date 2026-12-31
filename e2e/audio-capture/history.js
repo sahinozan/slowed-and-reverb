@@ -201,6 +201,61 @@ const HISTORY = [
     expect: [{ code: 'click', during: 'during overlapping changes' }]
   },
   {
+    // Not a defect from the past: the control for feeding the reverb only
+    // once it is used. With reverb at 0 it is out of the graph, and one that
+    // didn't come in when it is turned up would leave the song dry with
+    // nothing else wrong.
+    id: 'reverb-stays-out',
+    commit: null,
+    defect: 'No reverb when it comes into use during a song: it was never put into the graph',
+    kind: 'surrogate',
+    note: 'Never shipped. The engines no longer connect the reverb when a setting uses it.',
+    browsers: both,
+    check: 'the reverb coming into use',
+    sites: ['youtube', 'spotify'],
+    mutations: ['youtube-main.js', 'spotify-main.js'].map((file) => ({
+      file,
+      find: 'if (pipeline.fed.has(node)) return;',
+      replace: 'if (pipeline.fed.has(node) || node === pipeline.convolver) return;',
+      label: 'a reverb taken into use is not connected'
+    })),
+    expect: [
+      { code: 'channel-silent', during: 'after the song with reverb:' },
+      { code: 'channel-silent', during: 'after the song with reverb again:' }
+    ]
+  },
+  {
+    // Found in review, before it shipped. Firefox's audio clock stands still
+    // for the page during a task, so a fade scheduled in the task that also
+    // builds the reverb comes too late and jumps. How often depends on how
+    // long the build takes, which is made long enough here (60 ms, as on a
+    // slow computer) for it to happen every time. Chromium's clock moves on.
+    // Not on Spotify, where in Firefox the reverb is built with the graph.
+    id: 'reverb-built-with-its-change',
+    commit: null,
+    defect: 'A click in Firefox when the effect is turned on with reverb: the reverb was built in the same task as the fades, which then came too late',
+    kind: 'narrow',
+    note: 'Never shipped. No commit is named because this control came with the change.',
+    browsers: ['firefox'],
+    check: 'the reverb coming into use',
+    sites: ['youtube'],
+    mutations: [
+      {
+        file: 'youtube-main.js',
+        find: 'pipeline.reverbTimer ??= window.setTimeout(() => {',
+        replace: '(() => {',
+        label: 'the reverb is built at once, among the changes'
+      },
+      {
+        file: 'youtube-main.js',
+        find: '      feed(pipeline, pipeline.convolver);\n    }, 0);',
+        replace: '      feed(pipeline, pipeline.convolver);\n      for (const from = performance.now(); performance.now() - from < 60;);\n    })();',
+        label: 'building it takes 60 ms'
+      }
+    ],
+    expect: [{ code: 'click', during: 'during turn on with reverb' }]
+  },
+  {
     id: '74032cc',
     commit: '74032cc',
     defect: "Spotify skipped every 12 to 13 s in Firefox: its own speed resets were undone by a change the engine hid with silence",
