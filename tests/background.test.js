@@ -1006,6 +1006,27 @@ describe('background service worker', () => {
     assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
   });
 
+  // As for a change of the settings: a page without a song has no effect yet.
+  test('keeps the icon off when a tab is loaded or shown while the effect waits for a song', async () => {
+    let processingActive = false;
+    const harness = setup({
+      session: {
+        'tabState:7': { origin: 'https://www.youtube.com', enabled: true, settings: SLOWED }
+      },
+      onTabMessage: () => ({ enabled: true, settings: SLOWED, processingActive })
+    });
+    const icons = async () => {
+      harness.calls.icons.length = 0;
+      await harness.events.tabUpdated.emit(7, { status: 'complete' }, { url: 'https://www.youtube.com/' });
+      await harness.events.tabActivated.emit({ tabId: 7 });
+      return harness.calls.icons.map(({ path }) => path[16]);
+    };
+
+    assert.deepEqual(await icons(), ['assets/icon16-off.png', 'assets/icon16-off.png']);
+    processingActive = true;
+    assert.deepEqual(await icons(), ['assets/icon16.png', 'assets/icon16.png']);
+  });
+
   // The page can stop the effect itself, on a song it can't change.
   test('turns the icon off when the page reports that its effect has stopped', async () => {
     const harness = setup();
@@ -1064,7 +1085,7 @@ describe('background service worker', () => {
   // Chromium starts this script for each tab event it listens to, in any tab
   // of any site. It may miss only events that change nothing for the user.
   describe('listening to the tabs', () => {
-    const ALL = ['loads', 'switches', 'closes'];
+    const ALL = ['loads', 'switches', 'closes', 'new ids'];
     const YOUTUBE = 'https://www.youtube.com/watch?v=example';
     const CHROMIUM = { ServiceWorkerGlobalScope: class {} };
     const stored = (enabled) => ({
@@ -1076,7 +1097,8 @@ describe('background service worker', () => {
     const listensTo = ({ events }) => Object.entries({
       loads: events.tabUpdated,
       switches: events.tabActivated,
-      closes: events.tabRemoved
+      closes: events.tabRemoved,
+      'new ids': events.tabReplaced
     }).filter(([, event]) => event.listeners.length > 0).map(([name]) => name);
     // A page answers once it has the scripts, and with the effect on.
     const begin = (options) => {
@@ -1129,9 +1151,56 @@ describe('background service worker', () => {
       // corrects its icon, should the one for "on" have come after "off".
       await apply(harness, false, 7);
       await settle();
-      assert.deepEqual(listensTo(harness), ['switches', 'closes']);
+      assert.deepEqual(listensTo(harness), ['switches', 'closes', 'new ids']);
       await harness.events.tabRemoved.emit(7);
       await harness.events.tabRemoved.emit(8);
+      await settle();
+      assert.deepEqual(harness.session.data, {});
+      assert.deepEqual(listensTo(harness), []);
+    });
+
+    // Chromium can throw a hidden tab's page away to save memory, and give the
+    // tab a new id with that.
+    test('takes the effect along when a tab gets a new id, and ends when that one closes', async () => {
+      const harness = begin({ activeTab: { id: 8, url: YOUTUBE }, session: stored(true) });
+      await harness.events.tabReplaced.emit(8, 7);
+      await settle();
+      assert.deepEqual(harness.session.data, { 'tabState:8': stored(true)['tabState:7'] });
+      assert.deepEqual(listensTo(harness), ALL);
+
+      for (const status of ['loading', 'complete']) {
+        await harness.events.tabUpdated.emit(8, { status }, { id: 8, url: YOUTUBE });
+      }
+      assert.equal(harness.calls.executeScript.length, 2);
+      assert.equal(harness.calls.icons.at(-1).tabId, 8);
+      assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+
+      await harness.events.tabRemoved.emit(8);
+      await settle();
+      assert.deepEqual(harness.session.data, {});
+      assert.deepEqual(listensTo(harness), []);
+    });
+
+    test('has the state for a new id before anything asks for it, and after a second new id too', async () => {
+      const harness = begin({ activeTab: { id: 9, url: YOUTUBE }, session: stored(true) });
+      harness.events.tabReplaced.emit(8, 7);
+      harness.events.tabReplaced.emit(9, 8);
+      harness.events.tabActivated.emit({ tabId: 9 });
+      const remembered = await dispatchRuntimeMessage(
+        harness.events.runtimeMessage,
+        { type: 'GET_TAB_STATE', url: YOUTUBE },
+        { tab: { id: 9, url: YOUTUBE } }
+      );
+      assert.equal(remembered.enabled, true);
+      await settle();
+      assert.match(harness.calls.icons.at(-1).path[16], /icon16\.png$/);
+      assert.deepEqual(Object.keys(harness.session.data), ['tabState:9']);
+    });
+
+    test('forgets a tab that closes just as it gets a new id', async () => {
+      const harness = begin({ session: stored(true) });
+      harness.events.tabReplaced.emit(8, 7);
+      harness.events.tabRemoved.emit(8);
       await settle();
       assert.deepEqual(harness.session.data, {});
       assert.deepEqual(listensTo(harness), []);
@@ -1231,12 +1300,12 @@ describe('background service worker', () => {
     // Firefox starts the script only for listeners that were there when it
     // started, so one that is added again could be missed.
     test('never ends in Firefox', async () => {
-      const harness = begin({ globals: {} });
+      const harness = begin({ globals: {}, beforeStart: ({ api }) => { delete api.tabs.onReplaced; } });
       await apply(harness, true);
       await apply(harness, false);
       await harness.events.tabRemoved.emit(7);
       await settle();
-      assert.deepEqual(listensTo(harness), ALL);
+      assert.deepEqual(listensTo(harness), ['loads', 'switches', 'closes']);
     });
   });
 

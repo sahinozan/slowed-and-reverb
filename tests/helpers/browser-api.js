@@ -128,6 +128,7 @@ function createBrowserApi(options = {}) {
     runtimeMessage: createEvent(),
     tabActivated: createEvent(),
     tabRemoved: createEvent(),
+    tabReplaced: createEvent(),
     tabUpdated: createEvent()
   };
   const local = new StorageArea(options.local);
@@ -219,6 +220,7 @@ function createBrowserApi(options = {}) {
     tabs: {
       onActivated: events.tabActivated,
       onRemoved: events.tabRemoved,
+      onReplaced: events.tabReplaced,
       onUpdated: events.tabUpdated,
       async query() {
         calls.order.push('tabs.query');
