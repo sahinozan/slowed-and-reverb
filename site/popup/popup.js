@@ -1819,7 +1819,8 @@ async function showActiveTab(current) {
   if (state?.enabled) {
     applySettingsToUI(state.settings);
     setPowerUI(true);
-    setTabIcon(tab.id, true);
+    // Left alone while the effect waits for a song, which may start just now.
+    if (state.processingActive ?? true) setTabIcon(tab.id, true);
     return;
   }
 

@@ -42,6 +42,8 @@ const SPOTIFY_PAGE_ORIGIN = 'https://open.spotify.com';
 const SPOTIFY_SCRIPT_IDS = ['spotify-main', 'spotify-bridge'];
 const spotifyBridgeTabs = new Set();
 const youtubeTabs = new Map();
+// Once a tab has got a new id: done when its state is there (handleTabReplaced).
+let tabStatesMoved = null;
 const YOUTUBE_PERMISSION_ORIGINS = Object.freeze({
   'www.youtube.com': 'https://www.youtube.com/*',
   'music.youtube.com': 'https://music.youtube.com/*'
@@ -164,6 +166,7 @@ async function rememberTabState(tabId, url, enabled, settings) {
 }
 
 async function recallTabState(tabId, url) {
+  if (tabStatesMoved) await tabStatesMoved;
   const key = tabStateKey(tabId);
   const entry = (await api.storage.session.get(key))[key];
   if (entry?.origin !== getOrigin(url)) return null;
@@ -175,7 +178,16 @@ async function recallTabState(tabId, url) {
 }
 
 async function forgetTabState(tabId) {
+  if (tabStatesMoved) await tabStatesMoved;
   await changeTabStates(api.storage.session.remove(tabStateKey(tabId)));
+}
+
+// Stored for the new id before it is removed for the old one, so that this
+// script doesn't stop listening in between (listenAsNeeded).
+async function copyTabState(oldTabId, tabId) {
+  const key = tabStateKey(oldTabId);
+  const entry = (await api.storage.session.get(key))[key];
+  if (entry) await changeTabStates(api.storage.session.set({ [tabStateKey(tabId)]: entry }));
 }
 
 // The tab's last shortcut in this run of the script, or null when there
@@ -598,6 +610,15 @@ function handleTabRemoved(tabId) {
   forgetTabState(tabId).catch(() => {});
 }
 
+// Chromium can throw away the page of a hidden tab to save memory, and may
+// give the tab a new id with that. Its state goes along, so that the effect
+// comes back when the tab is shown and its page loads again. All else that is
+// kept for a tab is about the page that is gone.
+function handleTabReplaced(tabId, oldTabId) {
+  tabStatesMoved = Promise.resolve(tabStatesMoved).then(() => copyTabState(oldTabId, tabId)).catch(() => {});
+  handleTabRemoved(oldTabId);
+}
+
 async function handleTabActivated({ tabId }) {
   let tabUrl = null;
   try {
@@ -609,7 +630,7 @@ async function handleTabActivated({ tabId }) {
     return;
   }
   const state = await getTabState(tabId);
-  await setTabIcon(tabId, Boolean(state?.enabled));
+  await setTabIcon(tabId, effectWorks(state));
 }
 
 async function handleTabUpdated(tabId, changeInfo, tab) {
@@ -632,7 +653,7 @@ async function handleTabUpdated(tabId, changeInfo, tab) {
 
   // Injection asks this worker for remembered state and restores it inside the page.
   const state = await getTabState(tabId);
-  await setTabIcon(tabId, Boolean(state?.enabled));
+  await setTabIcon(tabId, effectWorks(state));
 }
 
 // Chromium starts this script for every tab event it listens to, in any tab
@@ -641,6 +662,8 @@ async function handleTabUpdated(tabId, changeInfo, tab) {
 // Until it has seen that, and when anything goes wrong, it listens to all.
 function listenToTabs() {
   api.tabs.onRemoved.addListener(handleTabRemoved);
+  // Only Chromium gives a tab a new id. Firefox need not have the event.
+  api.tabs.onReplaced?.addListener(handleTabReplaced);
   api.tabs.onActivated.addListener(handleTabActivated);
   api.tabs.onUpdated.addListener(handleTabUpdated);
 }
@@ -674,6 +697,7 @@ async function listenAsNeeded() {
   if (states.length > 0) return;
   api.tabs.onActivated.removeListener(handleTabActivated);
   api.tabs.onRemoved.removeListener(handleTabRemoved);
+  api.tabs.onReplaced?.removeListener(handleTabReplaced);
 }
 
 // The event that starts the script is handed only to listeners that are there
