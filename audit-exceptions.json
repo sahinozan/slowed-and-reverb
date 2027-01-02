@@ -30,20 +30,18 @@
     "advisory": "GHSA-c859-jr93-m5j4",
     "package": "minimatch",
     "versions": [
-      "10.2.6",
-      "11.0.10"
+      "10.2.6"
     ],
-    "reason": "web-ext's FileFilter calls multimatch, which calls minimatch.match() and never minimatch.escape(), using only built-in ignore patterns and this repository's build paths. No multimatch release accepts minimatch 11 yet. ESLint's 11.0.10 already has the fix.",
+    "reason": "web-ext's FileFilter calls multimatch, which calls minimatch.match() and never minimatch.escape(), using only built-in ignore patterns and this repository's build paths. No multimatch release accepts minimatch 11 yet. ESLint's own copy already has the fix.",
     "reviewBy": "2027-03-15"
   },
   {
     "advisory": "GHSA-g3hv-75wg-m249",
     "package": "minimatch",
     "versions": [
-      "10.2.6",
-      "11.0.10"
+      "10.2.6"
     ],
-    "reason": "The slow path needs optimizationLevel 2 or more, which neither web-ext nor multimatch sets, and all patterns come from web-ext's defaults and this repository. The fix is in minimatch 11, which multimatch does not accept yet and ESLint's 11.0.10 already has.",
+    "reason": "The slow path needs optimizationLevel 2 or more, which neither web-ext nor multimatch sets, and all patterns come from web-ext's defaults and this repository. The fix is in minimatch 11, which multimatch does not accept yet and ESLint's own copy already has.",
     "reviewBy": "2027-03-15"
   },
   {
@@ -108,15 +106,5 @@
     ],
     "reason": "The crash needs two low surrogates in a row. addons-linter, through web-ext and cheerio, only parses this repository's own built HTML, read as UTF-8, which can't produce them. No cheerio release accepts parse5 8 yet; jsdom's own copy, 8.1.1, has the fix.",
     "reviewBy": "2027-03-15"
-  },
-  {
-    "advisory": "GHSA-p9q2-3w37-w9wr",
-    "package": "minimatch",
-    "versions": [
-      "10.2.6",
-      "11.0.10"
-    ],
-    "reason": "Only ESLint's 11.0.10 is affected, and it only reads the short patterns in eslint.config.js and ESLint's defaults. The fix, 11.0.25, is newer than the 7 days .npmrc asks for until 2027-01-01. Update to it then and remove this entry.",
-    "reviewBy": "2027-01-08"
   }
 ]
